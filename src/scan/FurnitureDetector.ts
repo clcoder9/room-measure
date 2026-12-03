@@ -111,8 +111,10 @@ export class FurnitureDetector {
     uMax += 0.1;
     vMax += 0.1;
 
-    const cols = Math.min(260, Math.max(4, Math.ceil((uMax - uMin) / CELL_SIZE)));
-    const rows = Math.min(260, Math.max(4, Math.ceil((vMax - vMin) / CELL_SIZE)));
+    const maxSpan = Math.max(uMax - uMin, vMax - vMin);
+    const cellM = maxSpan > 24.0 ? maxSpan / 240 : CELL_SIZE;
+    const cols = Math.min(260, Math.max(4, Math.ceil((uMax - uMin) / cellM)));
+    const rows = Math.min(260, Math.max(4, Math.ceil((vMax - vMin) / cellM)));
     const total = cols * rows;
 
     const defaultCeilY = shell.ceilingY ?? shell.provisionalCeilingY;
@@ -135,8 +137,8 @@ export class FurnitureDetector {
       const pz = v.sumZ / v.hits;
       const u = px * ux + pz * uz;
       const vv = px * vx + pz * vz;
-      const cu = Math.floor((u - uMin) / CELL_SIZE);
-      const cv = Math.floor((vv - vMin) / CELL_SIZE);
+      const cu = Math.floor((u - uMin) / cellM);
+      const cv = Math.floor((vv - vMin) / cellM);
       if (cu < 0 || cu >= cols || cv < 0 || cv >= rows) continue;
 
       const idx = cv * cols + cu;
@@ -183,8 +185,8 @@ export class FurnitureDetector {
 
       const u = px * ux + pz * uz;
       const vv = px * vx + pz * vz;
-      const cu = Math.floor((u - uMin) / CELL_SIZE);
-      const cv = Math.floor((vv - vMin) / CELL_SIZE);
+      const cu = Math.floor((u - uMin) / cellM);
+      const cv = Math.floor((vv - vMin) / cellM);
       if (cu < 0 || cu >= cols || cv < 0 || cv >= rows) continue;
 
       const cellIdx = cv * cols + cu;
@@ -334,10 +336,10 @@ export class FurnitureDetector {
       for (const idx of compIndices) {
         const r = Math.floor(idx / cols);
         const c = idx - r * cols;
-        const cellU0 = uMin + c * CELL_SIZE;
-        const cellU1 = cellU0 + CELL_SIZE;
-        const cellV0 = vMin + r * CELL_SIZE;
-        const cellV1 = cellV0 + CELL_SIZE;
+        const cellU0 = uMin + c * cellM;
+        const cellU1 = cellU0 + cellM;
+        const cellV0 = vMin + r * cellM;
+        const cellV1 = cellV0 + cellM;
 
         if (cellU0 < cUMin) cUMin = cellU0;
         if (cellU1 > cUMax) cUMax = cellU1;
@@ -354,7 +356,8 @@ export class FurnitureDetector {
         allSmoothHs.push(smoothH[idx]);
       }
 
-      if (compIndices.length < 6 || totalHits < 8) continue;
+      const minCompCells = Math.max(3, Math.round(0.06 / (cellM * cellM)));
+      if (compIndices.length < minCompCells || totalHits < 8) continue;
 
       const rawUSpan = cUMax - cUMin;
       const rawVSpan = cVMax - cVMin;
@@ -415,7 +418,8 @@ export class FurnitureDetector {
 
       const uSpan = cUMax - cUMin;
       const vSpan = cVMax - cVMin;
-      if (!wallAdjacent && compIndices.length < 15) continue;
+      const minFreeCompCells = Math.max(6, Math.round(0.15 / (cellM * cellM)));
+      if (!wallAdjacent && compIndices.length < minFreeCompCells) continue;
       if (uSpan < 0.30 || vSpan < 0.30 || uSpan * vSpan < 0.20) continue;
 
       const heightMeters = round2(Math.min(ceilingH - 0.05, Math.max(0.30, tentativeH)));

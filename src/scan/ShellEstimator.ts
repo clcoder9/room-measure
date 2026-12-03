@@ -26,6 +26,11 @@ interface UVWallVoxel {
   viewpointMask: number;
 }
 
+interface DirectedGridEdge {
+  to: number;
+  dir: number;
+}
+
 const OCC_CELL = FREE_CELL_SIZE; // 0.10 m
 
 export function pointInPolygonXZ(
@@ -196,6 +201,7 @@ export class ShellEstimator {
     const frameCount = grid.getFrameCount();
     const distinctViewpoints = grid.getDistinctViewpoints();
     const voxelCount = grid.getVoxelCount();
+    const rejectedHallucinationFrames = grid.getRejectedFrames();
 
     const emptyShell: ShellEstimate = {
       valid: false,
@@ -220,7 +226,11 @@ export class ShellEstimator {
           frameCount,
           distinctViewpoints,
           readinessPct: Math.min(20, Math.round((wallVoxels.length / 35) * 20)),
-          guidanceHint: 'Pan slowly around the room walls and floor to start mapping.'
+          guidanceHint:
+            rejectedHallucinationFrames >= 4
+              ? 'Plain featureless surface detected — include floor/wall corners or edges while moving slowly.'
+              : 'Pan slowly around the room walls and floor to start mapping.',
+          rejectedHallucinationFrames
         }
       };
     }
@@ -297,7 +307,8 @@ export class ShellEstimator {
           frameCount,
           distinctViewpoints,
           readinessPct: 25,
-          guidanceHint: 'Keep panning across more walls to close the room perimeter.'
+          guidanceHint: 'Keep panning across more walls to close the room perimeter.',
+          rejectedHallucinationFrames
         }
       };
     }
@@ -319,7 +330,8 @@ export class ShellEstimator {
           frameCount,
           distinctViewpoints,
           readinessPct: 25,
-          guidanceHint: 'Keep panning across more walls to close the room perimeter.'
+          guidanceHint: 'Keep panning across more walls to close the room perimeter.',
+          rejectedHallucinationFrames
         }
       };
     }
@@ -342,7 +354,8 @@ export class ShellEstimator {
           frameCount,
           distinctViewpoints,
           readinessPct: 25,
-          guidanceHint: 'Walk further into the room and sweep all 4 walls.'
+          guidanceHint: 'Walk further into the room and sweep all 4 walls.',
+          rejectedHallucinationFrames
         }
       };
     }
@@ -409,7 +422,8 @@ export class ShellEstimator {
         frameCount,
         distinctViewpoints,
         readinessPct,
-        guidanceHint
+        guidanceHint,
+        rejectedHallucinationFrames
       }
     };
   }
@@ -430,7 +444,7 @@ export class ShellEstimator {
     let floorPlaneBestArea = 0;
     let ceilPlaneBestArea = 0;
 
-    for (const p of grid.getLatestPlanes()) {
+    for (const p of grid.getTrackedPlanes()) {
       if (p.orientation !== 'horizontal') continue;
       if (p.centerY < camY - 0.45 && p.areaSqM >= 1.2) {
         const b = Math.round(p.centerY / BIN);
@@ -506,7 +520,7 @@ export class ShellEstimator {
     }
 
     // Ceiling: fuse downward voxels + ceiling horizontal XRPlanes + wall-ceiling seam bins
-    for (const p of grid.getLatestPlanes()) {
+    for (const p of grid.getTrackedPlanes()) {
       if (p.orientation !== 'horizontal') continue;
       if (p.centerY > floorY + 1.85 && p.centerY < floorY + 4.2 && p.areaSqM >= 0.8) {
         const b = Math.round(p.centerY / BIN);
@@ -630,7 +644,7 @@ export class ShellEstimator {
       hist[bin] += v.sumWeight;
     }
 
-    for (const p of grid.getLatestPlanes()) {
+    for (const p of grid.getTrackedPlanes()) {
       if (p.orientation === 'vertical' && p.normalXZ) {
         const ang = Math.atan2(p.normalXZ[1], p.normalXZ[0]);
         const deg = (((ang * 180) / Math.PI) % 90 + 90) % 90;
@@ -808,15 +822,17 @@ export class ShellEstimator {
     uMax += 0.6;
     vMax += 0.6;
 
-    const cols = Math.min(250, Math.max(8, Math.ceil((uMax - uMin) / OCC_CELL)));
-    const rows = Math.min(250, Math.max(8, Math.ceil((vMax - vMin) / OCC_CELL)));
+    const maxSpan = Math.max(uMax - uMin, vMax - vMin);
+    const cellM = maxSpan > 23.0 ? maxSpan / 230 : OCC_CELL;
+    const cols = Math.min(250, Math.max(8, Math.ceil((uMax - uMin) / cellM)));
+    const rows = Math.min(250, Math.max(8, Math.ceil((vMax - vMin) / cellM)));
     const total = cols * rows;
     let occ = new Uint8Array(total);
     const travCount = new Uint16Array(total);
 
     for (let i = 0; i < freeUVs.length; i++) {
-      const cu = Math.floor((freeUVs[i].u - uMin) / OCC_CELL);
-      const cv = Math.floor((freeUVs[i].v - vMin) / OCC_CELL);
+      const cu = Math.floor((freeUVs[i].u - uMin) / cellM);
+      const cv = Math.floor((freeUVs[i].v - vMin) / cellM);
       if (cu >= 1 && cu < cols - 1 && cv >= 1 && cv < rows - 1) {
         const idx = cv * cols + cu;
         occ[idx] = 1;
@@ -824,22 +840,41 @@ export class ShellEstimator {
       }
     }
 
-    // Also include floor XRPlane polygons if available
-    for (const p of grid.getLatestPlanes()) {
-      if (p.orientation !== 'horizontal' || p.areaSqM < 1.2 || p.worldVertices.length < 9) {
+    // Rasterize tracked horizontal floor XRPlane interiors so featureless floor patches connect cleanly
+    const estFloorY = grid.getEstimatedFloorY();
+    for (const p of grid.getTrackedPlanes()) {
+      if (p.orientation !== 'horizontal' || p.areaSqM < 1.0 || p.worldVertices.length < 9) {
         continue;
       }
-      const floorY = grid.getEstimatedFloorY();
-      if (floorY !== null && Math.abs(p.centerY - floorY) > 0.12) continue;
-      // Rasterize bounding interior? Only vertices + centroid to avoid over-expanding L-shapes
+      if (estFloorY !== null && Math.abs(p.centerY - estFloorY) > 0.12) continue;
+
       const verts = p.worldVertices;
+      const polyUV: [number, number][] = [];
+      let pUMin = Infinity;
+      let pUMax = -Infinity;
+      let pVMin = Infinity;
+      let pVMax = -Infinity;
       for (let i = 0; i < verts.length; i += 3) {
         const u = verts[i] * ux + verts[i + 2] * uz;
         const v = verts[i] * vx + verts[i + 2] * vz;
-        const cu = Math.floor((u - uMin) / OCC_CELL);
-        const cv = Math.floor((v - vMin) / OCC_CELL);
-        if (cu >= 1 && cu < cols - 1 && cv >= 1 && cv < rows - 1) {
-          occ[cv * cols + cu] = 1;
+        polyUV.push([u, v]);
+        if (u < pUMin) pUMin = u;
+        if (u > pUMax) pUMax = u;
+        if (v < pVMin) pVMin = v;
+        if (v > pVMax) pVMax = v;
+      }
+
+      const cu0 = Math.max(1, Math.floor((pUMin - uMin) / cellM));
+      const cu1 = Math.min(cols - 2, Math.floor((pUMax - uMin) / cellM));
+      const cv0 = Math.max(1, Math.floor((pVMin - vMin) / cellM));
+      const cv1 = Math.min(rows - 2, Math.floor((pVMax - vMin) / cellM));
+      for (let cv = cv0; cv <= cv1; cv++) {
+        const cellV = vMin + (cv + 0.5) * cellM;
+        for (let cu = cu0; cu <= cu1; cu++) {
+          const cellU = uMin + (cu + 0.5) * cellM;
+          if (pointInPolygonXZ(cellU, cellV, polyUV)) {
+            occ[cv * cols + cu] = 1;
+          }
         }
       }
     }
@@ -875,33 +910,40 @@ export class ShellEstimator {
     occ = closed;
 
     // Expand behind wall-adjacent cabinets/furniture toward outer wall peaks
-    this.expandMaskToOuterWalls(occ, cols, rows, uMin, vMin, plusUPeaks, minusUPeaks, plusVPeaks, minusVPeaks);
+    this.expandMaskToOuterWalls(occ, cols, rows, uMin, vMin, cellM, plusUPeaks, minusUPeaks, plusVPeaks, minusVPeaks);
 
     // Trim narrow untraversed doorway protrusions outside strong perimeter wall peaks
-    this.closeUntraversedDoorwayNecks(occ, travCount, cols, rows, uMin, vMin, plusUPeaks, minusUPeaks, plusVPeaks, minusVPeaks);
+    this.closeUntraversedDoorwayNecks(occ, travCount, cols, rows, uMin, vMin, cellM, plusUPeaks, minusUPeaks, plusVPeaks, minusVPeaks);
 
-    // Flood-fill exterior from borders and fill interior islands < 2.5 m^2 (250 cells)
-    this.fillSmallInteriorHoles(occ, cols, rows, 250);
+    // Flood-fill exterior from borders and fill interior islands < 2.5 m^2
+    const maxHoleCells = Math.max(16, Math.round(2.5 / (cellM * cellM)));
+    this.fillSmallInteriorHoles(occ, cols, rows, maxHoleCells);
 
     // Keep single 4-connected component containing most camera trajectory cells (or largest)
     this.keepMainComponent(occ, travCount, cols, rows);
 
-    // Resolve any 2x2 diagonal checkerboard touches so boundary tracing is unambiguous
-    for (let r = 1; r < rows - 2; r++) {
-      for (let c = 1; c < cols - 2; c++) {
-        const a = occ[r * cols + c];
-        const b = occ[r * cols + c + 1];
-        const d = occ[(r + 1) * cols + c];
-        const e = occ[(r + 1) * cols + c + 1];
-        if (a === 1 && e === 1 && b === 0 && d === 0) {
-          occ[r * cols + c + 1] = 1;
-        } else if (b === 1 && d === 1 && a === 0 && e === 0) {
-          occ[r * cols + c] = 1;
+    // Multi-pass diagonal checkerboard cleanup so boundary tracing has no ambiguous pinch leaks
+    for (let pass = 0; pass < 8; pass++) {
+      let changed = false;
+      for (let r = 1; r < rows - 2; r++) {
+        for (let c = 1; c < cols - 2; c++) {
+          const a = occ[r * cols + c];
+          const b = occ[r * cols + c + 1];
+          const d = occ[(r + 1) * cols + c];
+          const e = occ[(r + 1) * cols + c + 1];
+          if (a === 1 && e === 1 && b === 0 && d === 0) {
+            occ[r * cols + c + 1] = 1;
+            changed = true;
+          } else if (b === 1 && d === 1 && a === 0 && e === 0) {
+            occ[r * cols + c] = 1;
+            changed = true;
+          }
         }
       }
+      if (!changed) break;
     }
 
-    const rawLoopUV = this.traceBoundaryLoop(occ, cols, rows, uMin, vMin);
+    const rawLoopUV = this.traceBoundaryLoop(occ, cols, rows, uMin, vMin, cellM);
     if (rawLoopUV.length < 4) return [];
 
     let simplified = simplifyOrthogonalLoop(rawLoopUV, 0.42);
@@ -929,19 +971,20 @@ export class ShellEstimator {
     rows: number,
     uMin: number,
     vMin: number,
+    cellM: number,
     plusUPeaks: WallPeak[],
     minusUPeaks: WallPeak[],
     plusVPeaks: WallPeak[],
     minusVPeaks: WallPeak[]
   ): void {
-    const MAX_GAP_CELLS = 8; // 0.80 m cabinet/furniture depth
+    const MAX_GAP_CELLS = Math.max(2, Math.round(0.80 / cellM)); // 0.80 m cabinet/furniture depth
 
     // plusU walls (left / -U side)
     for (const pk of plusUPeaks) {
       if (pk.upperWallHits === 0 && pk.spanM < 0.8) continue;
-      const cuPeak = Math.max(1, Math.min(cols - 2, Math.floor((pk.coord - uMin) / OCC_CELL)));
-      const cvStart = Math.max(1, Math.floor((pk.perpMin - vMin) / OCC_CELL));
-      const cvEnd = Math.min(rows - 2, Math.ceil((pk.perpMax - vMin) / OCC_CELL));
+      const cuPeak = Math.max(1, Math.min(cols - 2, Math.floor((pk.coord - uMin) / cellM)));
+      const cvStart = Math.max(1, Math.floor((pk.perpMin - vMin) / cellM));
+      const cvEnd = Math.min(rows - 2, Math.ceil((pk.perpMax - vMin) / cellM));
 
       for (let cv = cvStart; cv <= cvEnd; cv++) {
         let foundCu = -1;
@@ -952,7 +995,7 @@ export class ShellEstimator {
           }
         }
         if (foundCu > cuPeak) {
-          const foundU = uMin + (foundCu + 0.5) * OCC_CELL;
+          const foundU = uMin + (foundCu + 0.5) * cellM;
           const blocked = minusUPeaks.some(
             (op) => op.spanM >= 0.6 && op.coord > pk.coord + 0.12 && op.coord < foundU - 0.12
           );
@@ -968,9 +1011,9 @@ export class ShellEstimator {
     // minusU walls (right / +U side)
     for (const pk of minusUPeaks) {
       if (pk.upperWallHits === 0 && pk.spanM < 0.8) continue;
-      const cuPeak = Math.max(1, Math.min(cols - 2, Math.floor((pk.coord - uMin) / OCC_CELL)));
-      const cvStart = Math.max(1, Math.floor((pk.perpMin - vMin) / OCC_CELL));
-      const cvEnd = Math.min(rows - 2, Math.ceil((pk.perpMax - vMin) / OCC_CELL));
+      const cuPeak = Math.max(1, Math.min(cols - 2, Math.floor((pk.coord - uMin) / cellM)));
+      const cvStart = Math.max(1, Math.floor((pk.perpMin - vMin) / cellM));
+      const cvEnd = Math.min(rows - 2, Math.ceil((pk.perpMax - vMin) / cellM));
 
       for (let cv = cvStart; cv <= cvEnd; cv++) {
         let foundCu = -1;
@@ -981,7 +1024,7 @@ export class ShellEstimator {
           }
         }
         if (foundCu !== -1 && foundCu < cuPeak) {
-          const foundU = uMin + (foundCu + 0.5) * OCC_CELL;
+          const foundU = uMin + (foundCu + 0.5) * cellM;
           const blocked = plusUPeaks.some(
             (op) => op.spanM >= 0.6 && op.coord < pk.coord - 0.12 && op.coord > foundU + 0.12
           );
@@ -997,9 +1040,9 @@ export class ShellEstimator {
     // plusV walls (bottom / -V side)
     for (const pk of plusVPeaks) {
       if (pk.upperWallHits === 0 && pk.spanM < 0.8) continue;
-      const cvPeak = Math.max(1, Math.min(rows - 2, Math.floor((pk.coord - vMin) / OCC_CELL)));
-      const cuStart = Math.max(1, Math.floor((pk.perpMin - uMin) / OCC_CELL));
-      const cuEnd = Math.min(cols - 2, Math.ceil((pk.perpMax - uMin) / OCC_CELL));
+      const cvPeak = Math.max(1, Math.min(rows - 2, Math.floor((pk.coord - vMin) / cellM)));
+      const cuStart = Math.max(1, Math.floor((pk.perpMin - uMin) / cellM));
+      const cuEnd = Math.min(cols - 2, Math.ceil((pk.perpMax - uMin) / cellM));
 
       for (let cu = cuStart; cu <= cuEnd; cu++) {
         let foundCv = -1;
@@ -1010,7 +1053,7 @@ export class ShellEstimator {
           }
         }
         if (foundCv > cvPeak) {
-          const foundV = vMin + (foundCv + 0.5) * OCC_CELL;
+          const foundV = vMin + (foundCv + 0.5) * cellM;
           const blocked = minusVPeaks.some(
             (op) => op.spanM >= 0.6 && op.coord > pk.coord + 0.12 && op.coord < foundV - 0.12
           );
@@ -1026,9 +1069,9 @@ export class ShellEstimator {
     // minusV walls (top / +V side)
     for (const pk of minusVPeaks) {
       if (pk.upperWallHits === 0 && pk.spanM < 0.8) continue;
-      const cvPeak = Math.max(1, Math.min(rows - 2, Math.floor((pk.coord - vMin) / OCC_CELL)));
-      const cuStart = Math.max(1, Math.floor((pk.perpMin - uMin) / OCC_CELL));
-      const cuEnd = Math.min(cols - 2, Math.ceil((pk.perpMax - uMin) / OCC_CELL));
+      const cvPeak = Math.max(1, Math.min(rows - 2, Math.floor((pk.coord - vMin) / cellM)));
+      const cuStart = Math.max(1, Math.floor((pk.perpMin - uMin) / cellM));
+      const cuEnd = Math.min(cols - 2, Math.ceil((pk.perpMax - uMin) / cellM));
 
       for (let cu = cuStart; cu <= cuEnd; cu++) {
         let foundCv = -1;
@@ -1039,7 +1082,7 @@ export class ShellEstimator {
           }
         }
         if (foundCv !== -1 && foundCv < cvPeak) {
-          const foundV = vMin + (foundCv + 0.5) * OCC_CELL;
+          const foundV = vMin + (foundCv + 0.5) * cellM;
           const blocked = plusVPeaks.some(
             (op) => op.spanM >= 0.6 && op.coord < pk.coord - 0.12 && op.coord > foundV + 0.12
           );
@@ -1060,12 +1103,13 @@ export class ShellEstimator {
     rows: number,
     uMin: number,
     vMin: number,
+    cellM: number,
     plusUPeaks: WallPeak[],
     minusUPeaks: WallPeak[],
     plusVPeaks: WallPeak[],
     minusVPeaks: WallPeak[]
   ): void {
-    const MAX_DOOR_CELLS = 14; // 1.4 m
+    const MAX_DOOR_CELLS = Math.max(3, Math.round(1.40 / cellM)); // 1.4 m
     const trimFamily = (peaks: WallPeak[], axis: 'u' | 'v', inwardSign: 1 | -1) => {
       const primMin = axis === 'u' ? uMin : vMin;
       const tanMin = axis === 'u' ? vMin : uMin;
@@ -1075,9 +1119,9 @@ export class ShellEstimator {
 
       for (const pk of peaks) {
         if (pk.spanM < 1.2 || pk.upperWallHits < 4) continue;
-        const pPeak = Math.max(1, Math.min(primLimit - 2, Math.floor((pk.coord - primMin) / OCC_CELL)));
-        const tStart = Math.max(1, Math.floor((pk.perpMin - tanMin) / OCC_CELL));
-        const tEnd = Math.min(tanLimit - 2, Math.ceil((pk.perpMax - tanMin) / OCC_CELL));
+        const pPeak = Math.max(1, Math.min(primLimit - 2, Math.floor((pk.coord - primMin) / cellM)));
+        const tStart = Math.max(1, Math.floor((pk.perpMin - tanMin) / cellM));
+        const tEnd = Math.min(tanLimit - 2, Math.ceil((pk.perpMax - tanMin) / cellM));
         const outDir = -inwardSign;
 
         const span = tEnd - tStart + 1;
@@ -1291,26 +1335,27 @@ export class ShellEstimator {
     cols: number,
     rows: number,
     uMin: number,
-    vMin: number
+    vMin: number,
+    cellM: number
   ): [number, number][] {
     const stride = cols + 1;
-    const outgoing = new Map<number, number[]>();
+    const outgoing = new Map<number, DirectedGridEdge[]>();
 
-    const addEdge = (x0: number, y0: number, x1: number, y1: number) => {
+    const addEdge = (x0: number, y0: number, x1: number, y1: number, dir: number) => {
       const k0 = y0 * stride + x0;
       const k1 = y1 * stride + x1;
       const arr = outgoing.get(k0);
-      if (arr) arr.push(k1);
-      else outgoing.set(k0, [k1]);
+      if (arr) arr.push({ to: k1, dir });
+      else outgoing.set(k0, [{ to: k1, dir }]);
     };
 
     for (let r = 1; r < rows - 1; r++) {
       for (let c = 1; c < cols - 1; c++) {
         if (occ[r * cols + c] !== 1) continue;
-        if (occ[(r - 1) * cols + c] === 0) addEdge(c, r, c + 1, r);
-        if (occ[r * cols + c + 1] === 0) addEdge(c + 1, r, c + 1, r + 1);
-        if (occ[(r + 1) * cols + c] === 0) addEdge(c + 1, r + 1, c, r + 1);
-        if (occ[r * cols + c - 1] === 0) addEdge(c, r + 1, c, r);
+        if (occ[(r - 1) * cols + c] === 0) addEdge(c, r, c + 1, r, 0);
+        if (occ[r * cols + c + 1] === 0) addEdge(c + 1, r, c + 1, r + 1, 1);
+        if (occ[(r + 1) * cols + c] === 0) addEdge(c + 1, r + 1, c, r + 1, 2);
+        if (occ[r * cols + c - 1] === 0) addEdge(c, r + 1, c, r, 3);
       }
     }
 
@@ -1324,17 +1369,39 @@ export class ShellEstimator {
 
     const pts: [number, number][] = [];
     let cur = startKey;
-    const maxSteps = outgoing.size + 8;
+    let prevDir = 0;
+    const maxSteps = outgoing.size * 2 + 8;
 
     for (let step = 0; step < maxSteps; step++) {
       const gx = cur % stride;
       const gy = Math.floor(cur / stride);
-      pts.push([uMin + gx * OCC_CELL, vMin + gy * OCC_CELL]);
+      pts.push([uMin + gx * cellM, vMin + gy * cellM]);
 
       const nexts = outgoing.get(cur);
       if (!nexts || nexts.length === 0) break;
-      const nxt = nexts.pop()!;
-      cur = nxt;
+
+      let chosenIdx = 0;
+      if (nexts.length > 1) {
+        // Exterior-hugging left-turn priority: left (3) > straight (0) > right (1) > reverse (2)
+        const rank = (dir: number) => {
+          const turn = (dir - prevDir + 4) % 4;
+          if (turn === 3) return 0;
+          if (turn === 0) return 1;
+          if (turn === 1) return 2;
+          return 3;
+        };
+        let bestRank = 99;
+        for (let i = 0; i < nexts.length; i++) {
+          const rk = rank(nexts[i].dir);
+          if (rk < bestRank) {
+            bestRank = rk;
+            chosenIdx = i;
+          }
+        }
+      }
+      const chosen = nexts.splice(chosenIdx, 1)[0];
+      prevDir = chosen.dir;
+      cur = chosen.to;
       if (cur === startKey) break;
     }
 

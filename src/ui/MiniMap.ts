@@ -31,14 +31,15 @@ export class MiniMap {
   private lastTransform: MapTransform | null = null;
   private dragTransform: MapTransform | null = null;
   private draggingIndex: number | null = null;
+  private lastDraggedCornerXZ: [number, number] | null = null;
   private draggingFurnitureId: string | null = null;
   private dragFurnOffset: [number, number] = [0, 0];
-  private onCornerDrag?: (index: number, newX: number, newZ: number) => void;
+  private onCornerDrag?: (index: number, newX: number, newZ: number, finalize?: boolean) => void;
   private onFurnitureDrag?: (id: string, newX: number, newZ: number) => void;
 
   constructor(
     parent: HTMLElement,
-    onCornerDrag?: (index: number, newX: number, newZ: number) => void,
+    onCornerDrag?: (index: number, newX: number, newZ: number, finalize?: boolean) => void,
     onFurnitureDrag?: (id: string, newX: number, newZ: number) => void
   ) {
     this.onCornerDrag = onCornerDrag;
@@ -115,6 +116,7 @@ export class MiniMap {
   public toggleExpand(): void {
     this.isExpanded = !this.isExpanded;
     this.draggingIndex = null;
+    this.lastDraggedCornerXZ = null;
     this.draggingFurnitureId = null;
     this.dragTransform = null;
 
@@ -171,6 +173,8 @@ export class MiniMap {
         e.stopPropagation();
         e.preventDefault();
         this.draggingIndex = bestIdx;
+        const p = this.lastFloorPoints[bestIdx];
+        this.lastDraggedCornerXZ = [p.x, p.z];
         this.dragTransform = { ...t };
         try {
           this.canvas.setPointerCapture(e.pointerId);
@@ -219,9 +223,23 @@ export class MiniMap {
       e.preventDefault();
       const pt = this.getCanvasPoint(e);
       const t = this.dragTransform;
-      const wx = t.centerX + (pt.x - t.w / 2) / t.scale;
-      const wz = t.centerZ + (pt.y - t.h / 2) / t.scale;
-      this.onCornerDrag(this.draggingIndex, wx, wz);
+      let wx = t.centerX + (pt.x - t.w / 2) / t.scale;
+      let wz = t.centerZ + (pt.y - t.h / 2) / t.scale;
+
+      // Subtle orthogonal snap (6 px) to adjacent corners' X/Z axes
+      const n = this.lastFloorPoints.length;
+      if (n >= 3) {
+        const snapTolM = 6 / Math.max(1, t.scale);
+        const adjIndices = [(this.draggingIndex - 1 + n) % n, (this.draggingIndex + 1) % n];
+        for (const ai of adjIndices) {
+          const ap = this.lastFloorPoints[ai];
+          if (Math.abs(wx - ap.x) <= snapTolM) wx = ap.x;
+          if (Math.abs(wz - ap.z) <= snapTolM) wz = ap.z;
+        }
+      }
+
+      this.lastDraggedCornerXZ = [wx, wz];
+      this.onCornerDrag(this.draggingIndex, wx, wz, false);
       return;
     }
 
@@ -243,9 +261,15 @@ export class MiniMap {
   private onCanvasPointerUp(e: PointerEvent): void {
     if (this.draggingIndex === null && this.draggingFurnitureId === null) return;
     e.stopPropagation();
+    const finishedIdx = this.draggingIndex;
+    const finishedXZ = this.lastDraggedCornerXZ;
     this.draggingIndex = null;
+    this.lastDraggedCornerXZ = null;
     this.draggingFurnitureId = null;
     this.dragTransform = null;
+    if (finishedIdx !== null && finishedXZ && this.onCornerDrag) {
+      this.onCornerDrag(finishedIdx, finishedXZ[0], finishedXZ[1], true);
+    }
     try {
       if (this.canvas.hasPointerCapture(e.pointerId)) {
         this.canvas.releasePointerCapture(e.pointerId);

@@ -233,6 +233,15 @@ function initApp(): void {
     onSessionStarted: () => {
       uiManager.showAROverlay();
       syncModeUI();
+      if (
+        xrManager.isAutoScanActive() &&
+        !xrManager.isViewerMode() &&
+        !xrManager.isSessionDepthActiveOrSupported()
+      ) {
+        xrManager.setAutoScanActive(false);
+        syncModeUI();
+        uiManager.showToast('Depth sensing unsupported on this device — switched to Manual AR');
+      }
     },
     onSessionEnded: () => {
       uiManager.showLandingScreen();
@@ -361,6 +370,14 @@ function initApp(): void {
       const unit = xrManager.getRoomManager().getUnitSystem();
       xrManager.getScanController().setUnitSystem(unit);
       autoScanHUD.update(shell, stats, unit, furniture.length, openings.length);
+    }
+  });
+
+  xrManager.getScanController().setOnDepthUnavailable((reason) => {
+    if (xrManager.isAutoScanActive()) {
+      xrManager.setAutoScanActive(false);
+      syncModeUI();
+      uiManager.showToast(reason);
     }
   });
 

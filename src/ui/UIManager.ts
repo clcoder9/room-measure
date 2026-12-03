@@ -86,6 +86,8 @@ export class UIManager {
   private helpCloseBtn: HTMLButtonElement | null;
   private photoFileInput: HTMLInputElement;
   private pendingTextureSurfaceKey: string | null = null;
+  private pendingNewRoomConfirmUntil = 0;
+  private pendingNewRoomTimer: number | null = null;
 
   constructor(
     els: UIElements,
@@ -147,8 +149,8 @@ export class UIManager {
 
     this.miniMap = new MiniMap(
       this.els.arOverlay,
-      (index, wx, wz) => {
-        this.roomManager.updateFloorPoint(index, wx, wz);
+      (index, wx, wz, finalize) => {
+        this.roomManager.updateFloorPoint(index, wx, wz, Boolean(finalize));
       },
       (id, wx, wz) => {
         this.roomManager.updateFurniture(id, { centerXZ: [wx, wz], source: 'manual' });
@@ -459,6 +461,26 @@ export class UIManager {
     this.els.btnPinPoint.addEventListener('click', (e) => {
       e.stopPropagation();
       if (!this.roomManager.isMarkingOpening() && this.roomManager.getState() === 'COMPLETED') {
+        const now = Date.now();
+        if (now > this.pendingNewRoomConfirmUntil && this.roomManager.getFloorPoints().length > 0) {
+          this.pendingNewRoomConfirmUntil = now + 3200;
+          this.els.btnPinPoint.textContent = '⚠️ Tap Again to Clear Room';
+          this.showToast('Tap again to clear room and start new measurement');
+          if (this.pendingNewRoomTimer !== null) {
+            clearTimeout(this.pendingNewRoomTimer);
+          }
+          this.pendingNewRoomTimer = window.setTimeout(() => {
+            this.pendingNewRoomTimer = null;
+            this.pendingNewRoomConfirmUntil = 0;
+            this.renderMetrics(this.roomManager.getMetrics());
+          }, 3200);
+          return;
+        }
+        if (this.pendingNewRoomTimer !== null) {
+          clearTimeout(this.pendingNewRoomTimer);
+          this.pendingNewRoomTimer = null;
+        }
+        this.pendingNewRoomConfirmUntil = 0;
         this.roomManager.reset();
         this.showToast('Starting new room measurement');
       } else {
@@ -1059,6 +1081,18 @@ export class UIManager {
                         : '';
                     const wDisp = (op.widthMeters * mToUnit).toFixed(2);
                     const hDisp = (op.heightMeters * mToUnit).toFixed(2);
+                    const wallSelectHtml = isClosed
+                      ? `<select class="texture-select" data-edit-op-wall="${this.escapeHtml(op.id)}" aria-label="Assign opening wall">
+                          <option value="" ${op.wallIndex === undefined ? 'selected' : ''}>Area Only</option>
+                          ${floorPts
+                            .map((p1, wi) => {
+                              const p2 = floorPts[(wi + 1) % floorPts.length];
+                              const wLen = calculateHorizontalDistance(p1, p2);
+                              return `<option value="${wi}" ${op.wallIndex === wi ? 'selected' : ''}>Wall #${wi + 1} (${formatDistance(wLen, unit)})</option>`;
+                            })
+                            .join('')}
+                        </select>`
+                      : '';
                     return `
               <div class="list-item-row">
                 <div class="list-item-main">
@@ -1066,6 +1100,7 @@ export class UIManager {
                   <span class="list-item-sub">${this.escapeHtml(`${wallInfo}${sillInfo}`.replace(/^ • /, ''))}</span>
                 </div>
                 <div class="list-item-actions">
+                  ${wallSelectHtml}
                   <input type="number" step="0.05" min="0.1" class="inline-dim-input" value="${wDisp}" aria-label="Edit opening width in ${unitShort}" data-edit-op-w="${this.escapeHtml(op.id)}" />
                   <span class="dim-x">×</span>
                   <input type="number" step="0.05" min="0.1" class="inline-dim-input" value="${hDisp}" aria-label="Edit opening height in ${unitShort}" data-edit-op-h="${this.escapeHtml(op.id)}" />
@@ -1258,6 +1293,7 @@ export class UIManager {
     const roomInput = content.querySelector<HTMLInputElement>('#room-name-input');
     roomInput?.addEventListener('input', () => {
       this.currentRoomNameDraft = roomInput.value;
+      this.roomManager.setRoomName(roomInput.value);
     });
 
     content.querySelectorAll<HTMLButtonElement>('[data-start-mark]').forEach((btn) => {
@@ -1275,14 +1311,20 @@ export class UIManager {
         const spec = btn.getAttribute('data-preset-opening');
         if (!spec) return;
         const [type, wStr, hStr, label] = spec.split(':');
-        this.roomManager.addOpening(
-          type === 'window' ? 'window' : 'door',
-          parseFloat(wStr),
-          parseFloat(hStr),
-          label
-        );
+        const opType = type === 'window' ? 'window' : 'door';
+        const w = parseFloat(wStr);
+        const h = parseFloat(hStr);
+        const placement = this.roomManager.findDefaultWallPlacement(opType, w);
+        this.roomManager.addOpening(opType, w, h, label, {
+          ...placement,
+          source: 'manual'
+        });
         this.renderExportModalBody();
-        this.showToast(`Added ${label}`);
+        this.showToast(
+          placement.wallIndex !== undefined
+            ? `Added ${label} on Wall #${placement.wallIndex + 1}`
+            : `Added ${label}`
+        );
       });
     });
 
@@ -1351,6 +1393,38 @@ export class UIManager {
         this.showToast('Opening added');
       });
     }
+
+    content.querySelectorAll<HTMLSelectElement>('[data-edit-op-wall]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const id = sel.getAttribute('data-edit-op-wall');
+        if (!id) return;
+        const val = sel.value;
+        if (val === '') {
+          this.roomManager.updateOpening(id, {
+            wallIndex: undefined,
+            offsetAlongWallMeters: undefined,
+            source: 'manual'
+          });
+        } else {
+          const wallIndex = parseInt(val, 10);
+          const pts = this.roomManager.getFloorPoints();
+          const op = this.roomManager.getOpenings().find((o) => o.id === id);
+          if (Number.isInteger(wallIndex) && pts[wallIndex]) {
+            const p1 = pts[wallIndex];
+            const p2 = pts[(wallIndex + 1) % pts.length];
+            const wallLen = calculateHorizontalDistance(p1, p2);
+            const widthM = op?.widthMeters ?? 0.9;
+            const offsetAlong = Math.max(0, Math.round((wallLen - widthM) * 50) / 100);
+            this.roomManager.updateOpening(id, {
+              wallIndex,
+              offsetAlongWallMeters: offsetAlong,
+              source: 'manual'
+            });
+          }
+        }
+        this.renderExportModalBody();
+      });
+    });
 
     content.querySelectorAll<HTMLInputElement>('[data-edit-op-w], [data-edit-op-h]').forEach((inp) => {
       inp.addEventListener('change', () => {
@@ -1477,15 +1551,20 @@ export class UIManager {
     });
 
     const saveRoomBtn = content.querySelector<HTMLButtonElement>('#btn-save-room');
-    saveRoomBtn?.addEventListener('click', () => {
+    saveRoomBtn?.addEventListener('click', async () => {
       if (this.roomManager.getFloorPoints().length < 2) {
         this.showToast('Pin at least 2 corners before saving');
         return;
       }
       const name = roomInput?.value || this.currentRoomNameDraft || 'Measured Room';
-      const saved = this.roomManager.saveCurrentRoom(name);
+      const { record, ok } = await this.roomManager.saveCurrentRoom(name);
+      this.currentRoomNameDraft = record.name;
       this.renderExportModalBody();
-      this.showToast(`Saved "${saved.name}" to history`);
+      this.showToast(
+        ok
+          ? `Saved "${record.name}" to history`
+          : `Saved "${record.name}" in memory (storage full)`
+      );
     });
 
     content.querySelectorAll<HTMLButtonElement>('[data-load-room]').forEach((btn) => {
@@ -1493,6 +1572,7 @@ export class UIManager {
         const id = btn.getAttribute('data-load-room');
         if (!id) return;
         if (this.roomManager.loadSavedRoom(id)) {
+          this.currentRoomNameDraft = this.roomManager.getRoomName();
           this.renderExportModalBody();
           this.showToast('Room loaded into 3D scene');
         }

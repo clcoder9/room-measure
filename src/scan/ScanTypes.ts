@@ -59,9 +59,11 @@ export interface ScanStats {
   distinctViewpoints: number;
   readinessPct: number;
   guidanceHint: string;
+  rejectedHallucinationFrames?: number;
 }
 
 export interface SerializedPlaneInput {
+  id?: number;
   orientation: 'horizontal' | 'vertical' | 'unknown';
   worldVertices: Float32Array;
   areaSqM: number;

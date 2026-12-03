@@ -37,6 +37,13 @@ export class ScanController {
   private latestPathXZ: Float32Array = new Float32Array(0);
   private unitSystem: UnitSystem = 'metric';
 
+  private planeIds = new WeakMap<object, number>();
+  private nextPlaneId = 1;
+  private activeStartTime = 0;
+  private ingestedAnyFrame = false;
+  private depthUnavailableFired = false;
+  private onDepthUnavailableCallback?: (reason: string) => void;
+
   private onUpdateCallback?: (
     shell: ShellEstimate,
     stats: ScanStats,
@@ -112,6 +119,10 @@ export class ScanController {
     this.onUpdateCallback = cb;
   }
 
+  public setOnDepthUnavailable(cb: (reason: string) => void): void {
+    this.onDepthUnavailableCallback = cb;
+  }
+
   public setUnitSystem(unit: UnitSystem): void {
     this.unitSystem = unit;
     if (this.active && this.latestShell) {
@@ -137,6 +148,9 @@ export class ScanController {
     this.paused = false;
     this.isSimulator = isSimulator;
     this.lastSampleTime = 0;
+    this.activeStartTime = performance.now();
+    this.ingestedAnyFrame = false;
+    this.depthUnavailableFired = false;
     this.visuals.setActive(true);
   }
 
@@ -159,6 +173,11 @@ export class ScanController {
     this.latestOpenings = [];
     this.latestPathXZ = new Float32Array(0);
     this.lastSampleTime = 0;
+    this.planeIds = new WeakMap<object, number>();
+    this.nextPlaneId = 1;
+    this.activeStartTime = performance.now();
+    this.ingestedAnyFrame = false;
+    this.depthUnavailableFired = false;
     this.visuals.reset();
     const msg: WorkerInMessage = { type: 'RESET', scanId: this.scanId };
     this.worker.postMessage(msg);
@@ -222,7 +241,13 @@ export class ScanController {
     if (timestamp - this.lastSampleTime < SAMPLE_INTERVAL_MS) return;
 
     const extFrame = frame as ExtendedXRFrame;
-    if (typeof extFrame.getDepthInformation !== 'function') return;
+    if (typeof extFrame.getDepthInformation !== 'function') {
+      if (!this.isSimulator && !this.depthUnavailableFired) {
+        this.depthUnavailableFired = true;
+        this.onDepthUnavailableCallback?.('WebXR Depth API is not supported on this browser/device.');
+      }
+      return;
+    }
 
     const viewerPose = frame.getViewerPose(refSpace);
     if (!viewerPose || viewerPose.views.length === 0) return;
@@ -232,10 +257,22 @@ export class ScanController {
     try {
       depthInfo = extFrame.getDepthInformation(view);
     } catch {
+      depthInfo = null;
+    }
+    if (!depthInfo || depthInfo.data.byteLength === 0) {
+      if (
+        !this.isSimulator &&
+        !this.ingestedAnyFrame &&
+        !this.depthUnavailableFired &&
+        performance.now() - this.activeStartTime > 4000
+      ) {
+        this.depthUnavailableFired = true;
+        this.onDepthUnavailableCallback?.('No depth buffer received from ARCore — switching to Manual AR.');
+      }
       return;
     }
-    if (!depthInfo || depthInfo.data.byteLength === 0) return;
 
+    this.ingestedAnyFrame = true;
     this.lastSampleTime = timestamp;
 
     const depthBuffer = depthInfo.data.slice(0);
@@ -392,7 +429,14 @@ export class ScanController {
         }
       }
 
+      let planeId = this.planeIds.get(plane);
+      if (planeId === undefined) {
+        planeId = this.nextPlaneId++;
+        this.planeIds.set(plane, planeId);
+      }
+
       out.push({
+        id: planeId,
         orientation: orient,
         worldVertices,
         areaSqM: Math.abs(area2) * 0.5,

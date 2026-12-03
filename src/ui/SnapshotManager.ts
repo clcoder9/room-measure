@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoomManager } from '../measurement/RoomManager';
 import { XRManager } from '../xr/XRManager';
 import { formatArea, formatDistance, formatVolume } from '../measurement/math';
+import type { FurnitureBox, WallOpening } from '../scan/ScanTypes';
 
 export class SnapshotManager {
   private roomManager: RoomManager;
@@ -97,14 +98,37 @@ export class SnapshotManager {
     ctx.fillStyle = '#94a3b8';
     ctx.font = `${Math.round(topBarHeight * 0.22)}px system-ui, -apple-system, sans-serif`;
     ctx.fillText(
-      `Room Measurement Report • ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+      `3D Schematic Snapshot • ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
       24,
       topBarHeight * 0.72
     );
 
     // 4. Draw 2D Floor Plan Blueprint (Picture-in-Picture in top-right)
-    const floorPts = this.roomManager.getFloorPoints();
-    const isClosed = this.roomManager.isClosed();
+    let floorPts = this.roomManager.getFloorPoints();
+    let isClosed = this.roomManager.isClosed();
+    let furniture: FurnitureBox[] = this.roomManager.getFurniture();
+    let openings: WallOpening[] = this.roomManager.getOpenings();
+    const metrics = this.roomManager.getMetrics();
+    let floorArea = metrics.floorArea;
+    let ceilingHeight = metrics.ceilingHeight;
+    let volume = metrics.volume;
+    let perimeter = metrics.perimeter;
+
+    if (floorPts.length === 0 && this.xrManager.isAutoScanActive()) {
+      const sc = this.xrManager.getScanController();
+      const shell = sc.getLatestShell();
+      if (shell && shell.valid && shell.cornersXZ.length >= 3) {
+        floorPts = shell.cornersXZ.map(([x, z]) => new THREE.Vector3(x, shell.floorY, z));
+        isClosed = true;
+        furniture = sc.getLatestFurniture();
+        openings = sc.getLatestOpenings();
+        floorArea = shell.floorAreaSqM;
+        perimeter = shell.perimeterM;
+        const h = shell.ceilingY !== null ? shell.ceilingY - shell.floorY : 0;
+        ceilingHeight = h;
+        volume = floorArea > 0 && h > 0 ? floorArea * h : 0;
+      }
+    }
 
     if (floorPts.length >= 2) {
       const planSize = Math.min(width * 0.38, height * 0.25, 240);
@@ -128,6 +152,8 @@ export class SnapshotManager {
         ctx,
         floorPts,
         isClosed,
+        furniture,
+        openings,
         planX + 12,
         planY + 30,
         planSize - 24,
@@ -137,7 +163,6 @@ export class SnapshotManager {
     }
 
     // 5. Draw Bottom Metrics HUD Card
-    const metrics = this.roomManager.getMetrics();
     const unitSystem = this.roomManager.getUnitSystem();
     const bottomCardHeight = Math.max(120, height * 0.16);
     const bottomY = height - bottomCardHeight - 24;
@@ -155,22 +180,22 @@ export class SnapshotManager {
     const cols = [
       {
         label: 'FLOOR AREA',
-        val: metrics.floorArea > 0 ? formatArea(metrics.floorArea, unitSystem, false) : '--',
+        val: floorArea > 0 ? formatArea(floorArea, unitSystem, false) : '--',
         highlight: true
       },
       {
         label: 'ROOM VOLUME',
-        val: metrics.volume > 0 ? formatVolume(metrics.volume, unitSystem, false) : '--',
+        val: volume > 0 ? formatVolume(volume, unitSystem, false) : '--',
         highlight: true
       },
       {
         label: 'CEILING HEIGHT',
-        val: metrics.ceilingHeight > 0 ? formatDistance(metrics.ceilingHeight, unitSystem) : '--',
+        val: ceilingHeight > 0 ? formatDistance(ceilingHeight, unitSystem) : '--',
         highlight: false
       },
       {
         label: 'PERIMETER',
-        val: metrics.perimeter > 0 ? formatDistance(metrics.perimeter, unitSystem) : '--',
+        val: perimeter > 0 ? formatDistance(perimeter, unitSystem) : '--',
         highlight: false
       }
     ];
@@ -201,6 +226,8 @@ export class SnapshotManager {
     ctx: CanvasRenderingContext2D,
     points: THREE.Vector3[],
     isClosed: boolean,
+    furniture: FurnitureBox[],
+    openings: WallOpening[],
     x: number,
     y: number,
     w: number,
@@ -235,6 +262,22 @@ export class SnapshotManager {
       ctx.fill();
     }
 
+    for (const f of furniture) {
+      const fx = toX(f.centerXZ[0]);
+      const fy = toY(f.centerXZ[1]);
+      const fw = f.widthMeters * scale;
+      const fd = f.depthMeters * scale;
+      ctx.save();
+      ctx.translate(fx, fy);
+      ctx.rotate(f.yawRad);
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.25)';
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(-fw * 0.5, -fd * 0.5, fw, fd);
+      ctx.strokeRect(-fw * 0.5, -fd * 0.5, fw, fd);
+      ctx.restore();
+    }
+
     ctx.strokeStyle = '#00f2fe';
     ctx.lineWidth = 2.5;
     ctx.beginPath();
@@ -246,6 +289,30 @@ export class SnapshotManager {
       ctx.lineTo(toX(points[0].x), toY(points[0].z));
     }
     ctx.stroke();
+
+    if (isClosed && points.length >= 3 && openings.length > 0) {
+      for (const op of openings) {
+        if (op.wallIndex === undefined || op.offsetAlongWallMeters === undefined) continue;
+        const p1 = points[op.wallIndex];
+        const p2 = points[(op.wallIndex + 1) % points.length];
+        if (!p1 || !p2) continue;
+        const dx = p2.x - p1.x;
+        const dz = p2.z - p1.z;
+        const wallLen = Math.hypot(dx, dz);
+        if (wallLen < 0.05) continue;
+        const s0 = Math.max(0, Math.min(wallLen, op.offsetAlongWallMeters));
+        const s1 = Math.max(s0 + 0.05, Math.min(wallLen, s0 + op.widthMeters));
+        ctx.save();
+        ctx.strokeStyle = op.type === 'door' ? '#f59e0b' : '#38bdf8';
+        ctx.lineWidth = 3.5;
+        if (op.type === 'door') ctx.setLineDash([4, 2]);
+        ctx.beginPath();
+        ctx.moveTo(toX(p1.x + (dx / wallLen) * s0), toY(p1.z + (dz / wallLen) * s0));
+        ctx.lineTo(toX(p1.x + (dx / wallLen) * s1), toY(p1.z + (dz / wallLen) * s1));
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
 
     points.forEach((p, idx) => {
       ctx.fillStyle = idx === 0 ? '#10b981' : '#00f2fe';

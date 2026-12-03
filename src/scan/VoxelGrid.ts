@@ -4,7 +4,10 @@ export const VOXEL_SIZE = 0.05;
 export const FREE_CELL_SIZE = 0.10;
 export const PASS_CELL_SIZE = 0.12;
 export const MAX_VOXELS = 60_000;
+export const MAX_FREE_CELLS = 50_000;
 export const MAX_PASS_CELLS = 45_000;
+export const MAX_SOLID_DEPTH_M = 4.2;
+export const SHOOT_THROUGH_DEPTH_M = 4.6;
 
 const GRID_COLS = 48;
 const GRID_ROWS = 36;
@@ -12,6 +15,7 @@ const GRID_UV_MIN = 0.04;
 const GRID_UV_MAX = 0.96;
 
 const OUT_OF_FOV = -1;
+const TRANSITION_BAND = -2;
 const HOLE = 0;
 const SHOOT_THROUGH = 999;
 
@@ -46,6 +50,10 @@ function hashFreeKey(kx: number, kz: number): number {
   return (kx + 4096) * 8192 + (kz + 4096);
 }
 
+function isValidFreeCoord(kx: number, kz: number): boolean {
+  return kx >= -4096 && kx <= 4095 && kz >= -4096 && kz <= 4095;
+}
+
 export function popcount32(n: number): number {
   let v = n >>> 0;
   v = v - ((v >>> 1) & 0x55555555);
@@ -59,11 +67,15 @@ export class VoxelGrid {
   private passCells = new Map<number, number>();
   private ceilingSeamBins = new Map<number, number>(); // 2cm Y bin -> hit count
   private latestPlanes: SerializedPlaneInput[] = [];
+  private trackedPlanes = new Map<number, { plane: SerializedPlaneInput; lastSeenFrame: number }>();
   private cameraPathXZ: number[] = [];
 
   private frameCount = 0;
+  private rejectedHallucinationFrames = 0;
   private globalViewpointMask = 0;
   private latestCamPos: [number, number, number] = [0, 1.4, 0];
+  private prevIngestPos: [number, number, number] | null = null;
+  private prevIngestFwd: [number, number, number] | null = null;
   private lastEstimatedFloorY: number | null = null;
 
   // Scratch buffers for 48x36 grid unprojection (zero per-frame allocations)
@@ -81,15 +93,23 @@ export class VoxelGrid {
     this.passCells.clear();
     this.ceilingSeamBins.clear();
     this.latestPlanes = [];
+    this.trackedPlanes.clear();
     this.cameraPathXZ = [];
     this.frameCount = 0;
+    this.rejectedHallucinationFrames = 0;
     this.globalViewpointMask = 0;
     this.latestCamPos = [0, 1.4, 0];
+    this.prevIngestPos = null;
+    this.prevIngestFwd = null;
     this.lastEstimatedFloorY = null;
   }
 
   public getFrameCount(): number {
     return this.frameCount;
+  }
+
+  public getRejectedFrames(): number {
+    return this.rejectedHallucinationFrames;
   }
 
   public getVoxelCount(): number {
@@ -123,6 +143,7 @@ export class VoxelGrid {
   public getFreeCellAtWorld(x: number, z: number): FreeCell | undefined {
     const kx = Math.floor(x / FREE_CELL_SIZE);
     const kz = Math.floor(z / FREE_CELL_SIZE);
+    if (!isValidFreeCoord(kx, kz)) return undefined;
     return this.freeCells.get(hashFreeKey(kx, kz));
   }
 
@@ -144,6 +165,13 @@ export class VoxelGrid {
   }
 
   public getLatestPlanes(): SerializedPlaneInput[] {
+    return this.latestPlanes;
+  }
+
+  public getTrackedPlanes(): SerializedPlaneInput[] {
+    if (this.trackedPlanes.size > 0) {
+      return Array.from(this.trackedPlanes.values()).map((e) => e.plane);
+    }
     return this.latestPlanes;
   }
 
@@ -182,13 +210,14 @@ export class VoxelGrid {
         if (dx * dx + dz * dz > 5) continue;
         const kx = ckx + dx;
         const kz = ckz + dz;
+        if (!isValidFreeCoord(kx, kz)) continue;
         const key = hashFreeKey(kx, kz);
         const cell = this.freeCells.get(key);
         if (cell) {
           cell.traversed = true;
           cell.freeHits = Math.max(cell.freeHits, 2);
           cell.lowFreeHits = Math.max(cell.lowFreeHits, 2);
-        } else {
+        } else if (this.freeCells.size < MAX_FREE_CELLS) {
           this.freeCells.set(key, {
             kx,
             kz,
@@ -205,6 +234,18 @@ export class VoxelGrid {
     this.frameCount++;
     this.latestCamPos = payload.cameraPos;
     this.latestPlanes = payload.planes;
+    for (const p of payload.planes) {
+      if (p.id !== undefined) {
+        this.trackedPlanes.set(p.id, { plane: p, lastSeenFrame: this.frameCount });
+      }
+    }
+    if (this.trackedPlanes.size > 24) {
+      for (const [id, entry] of this.trackedPlanes) {
+        if (this.frameCount - entry.lastSeenFrame > 120) {
+          this.trackedPlanes.delete(id);
+        }
+      }
+    }
 
     const vpBit = this.computeViewpointBit(payload.cameraPos, payload.cameraForward);
     this.globalViewpointMask = (this.globalViewpointMask | vpBit) >>> 0;
@@ -228,6 +269,10 @@ export class VoxelGrid {
     const p9 = P[9] ?? 0;
 
     this.gridValid.fill(0);
+
+    let validCount = 0;
+    let sumD = 0;
+    let sumDSq = 0;
 
     // 1. Sample 48x36 grid & unproject into view space
     for (let r = 0; r < GRID_ROWS; r++) {
@@ -253,10 +298,18 @@ export class VoxelGrid {
           this.gridD[idx] = HOLE;
           continue;
         }
-        if (d > 5.2) {
+        if (d > SHOOT_THROUGH_DEPTH_M) {
           this.gridD[idx] = SHOOT_THROUGH;
           continue;
         }
+        if (d > MAX_SOLID_DEPTH_M) {
+          this.gridD[idx] = TRANSITION_BAND;
+          continue;
+        }
+
+        validCount++;
+        sumD += d;
+        sumDSq += d * d;
 
         this.gridD[idx] = d;
         const ndcX = 2 * u - 1;
@@ -266,12 +319,53 @@ export class VoxelGrid {
       }
     }
 
+    // Reject monocular smooth-depth flat-sheet hallucinations on featureless white walls/ceilings
+    if (validCount >= 600) {
+      const meanD = sumD / validCount;
+      const varianceD = Math.max(0, sumDSq / validCount - meanD * meanD);
+      const stdD = Math.sqrt(varianceD);
+      if (stdD < 0.006 * meanD) {
+        this.rejectedHallucinationFrames++;
+        return;
+      }
+    }
+
+    let motionFactor = 1.0;
+    if (this.prevIngestPos !== null && this.prevIngestFwd !== null) {
+      const posDelta = Math.hypot(
+        payload.cameraPos[0] - this.prevIngestPos[0],
+        payload.cameraPos[1] - this.prevIngestPos[1],
+        payload.cameraPos[2] - this.prevIngestPos[2]
+      );
+      const fwdDot = Math.max(
+        -1,
+        Math.min(
+          1,
+          payload.cameraForward[0] * this.prevIngestFwd[0] +
+            payload.cameraForward[1] * this.prevIngestFwd[1] +
+            payload.cameraForward[2] * this.prevIngestFwd[2]
+        )
+      );
+      const angDelta = Math.acos(fwdDot);
+      if (posDelta < 0.015 && angDelta < 0.02) {
+        motionFactor = 0.25;
+      }
+    }
+    if (motionFactor === 1.0 || this.prevIngestPos === null) {
+      this.prevIngestPos = [payload.cameraPos[0], payload.cameraPos[1], payload.cameraPos[2]];
+      this.prevIngestFwd = [
+        payload.cameraForward[0],
+        payload.cameraForward[1],
+        payload.cameraForward[2]
+      ];
+    }
+
     // 2. Edge-discontinuity filter + central-difference normals + voxel insertion
     for (let r = 1; r < GRID_ROWS - 1; r++) {
       for (let c = 1; c < GRID_COLS - 1; c++) {
         const idx = r * GRID_COLS + c;
         const d = this.gridD[idx];
-        if (d < 0.25 || d > 5.2) continue;
+        if (d < 0.25 || d > MAX_SOLID_DEPTH_M) continue;
 
         const idxL = idx - 1;
         const idxR = idx + 1;
@@ -284,10 +378,10 @@ export class VoxelGrid {
         const dD = this.gridD[idxD];
 
         if (
-          dL < 0.25 || dL > 5.2 ||
-          dR < 0.25 || dR > 5.2 ||
-          dU < 0.25 || dU > 5.2 ||
-          dD < 0.25 || dD > 5.2
+          dL < 0.25 || dL > MAX_SOLID_DEPTH_M ||
+          dR < 0.25 || dR > MAX_SOLID_DEPTH_M ||
+          dU < 0.25 || dU > MAX_SOLID_DEPTH_M ||
+          dD < 0.25 || dD > MAX_SOLID_DEPTH_M
         ) {
           continue;
         }
@@ -344,7 +438,8 @@ export class VoxelGrid {
         this.gridWorldY[idx] = yw;
         this.gridWorldNy[idx] = nyw;
 
-        const weight = nzV / Math.max(0.36, d * d);
+        const rangeTaper = d <= 2.4 ? 1.0 : Math.max(0.20, 1.0 - (d - 2.4) / 2.0);
+        const weight = (nzV / Math.max(1.0, d * d)) * rangeTaper * motionFactor;
         this.insertVoxel(xw, yw, zw, nxw, nyw, nzw, weight, vpBit);
       }
     }
@@ -406,7 +501,7 @@ export class VoxelGrid {
       for (let c = 1; c < GRID_COLS - 1; c += 2) {
         const idx = r * GRID_COLS + c;
         const d = this.gridD[idx];
-        if (d < 0.35 || d > 5.2) continue;
+        if (d < 0.35 || d > MAX_SOLID_DEPTH_M) continue;
 
         const xv = this.gridVx[idx];
         const yv = this.gridVy[idx];
@@ -434,13 +529,14 @@ export class VoxelGrid {
           const zt = camZ + dirZ * t;
           const kx = Math.floor(xt / FREE_CELL_SIZE);
           const kz = Math.floor(zt / FREE_CELL_SIZE);
+          if (!isValidFreeCoord(kx, kz)) continue;
           const fkey = hashFreeKey(kx, kz);
           const isLow = yt <= maxLowFreeY;
           const cell = this.freeCells.get(fkey);
           if (cell) {
             cell.freeHits++;
             if (isLow) cell.lowFreeHits++;
-          } else {
+          } else if (this.freeCells.size < MAX_FREE_CELLS) {
             this.freeCells.set(fkey, {
               kx,
               kz,
@@ -464,7 +560,7 @@ export class VoxelGrid {
         const d = this.gridD[idx];
         if (d < 0.45) continue;
         const isShootThrough = d === SHOOT_THROUGH;
-        if (!isShootThrough && d > 5.2) continue;
+        if (!isShootThrough && d > MAX_SOLID_DEPTH_M) continue;
 
         const u = GRID_UV_MIN + (c / (GRID_COLS - 1)) * (GRID_UV_MAX - GRID_UV_MIN);
         const ndcX = 2 * u - 1;
@@ -510,10 +606,46 @@ export class VoxelGrid {
           const curHits = this.passCells.get(pkey);
           if (curHits !== undefined) {
             if (curHits < 65535) this.passCells.set(pkey, curHits + 1);
-          } else if (this.passCells.size < MAX_PASS_CELLS) {
-            this.passCells.set(pkey, 1);
+          } else {
+            if (this.passCells.size >= MAX_PASS_CELLS) {
+              this.pruneWeakPassCells();
+            }
+            if (this.passCells.size < MAX_PASS_CELLS) {
+              this.passCells.set(pkey, 1);
+            }
           }
         }
+      }
+    }
+  }
+
+  private pruneWeakVoxels(): void {
+    let freed = 0;
+    for (const [k, v] of this.voxels) {
+      if (v.hits <= 1) {
+        this.voxels.delete(k);
+        freed++;
+        if (freed >= 12_000) break;
+      }
+    }
+    if (freed < 2_000) {
+      for (const [k, v] of this.voxels) {
+        if (v.sumWeight < 0.35 && v.hits <= 2) {
+          this.voxels.delete(k);
+          freed++;
+          if (freed >= 10_000) break;
+        }
+      }
+    }
+  }
+
+  private pruneWeakPassCells(): void {
+    let freed = 0;
+    for (const [k, hits] of this.passCells) {
+      if (hits <= 1) {
+        this.passCells.delete(k);
+        freed++;
+        if (freed >= 10_000) break;
       }
     }
   }
@@ -551,7 +683,10 @@ export class VoxelGrid {
     }
 
     if (this.voxels.size >= MAX_VOXELS) {
-      return;
+      this.pruneWeakVoxels();
+      if (this.voxels.size >= MAX_VOXELS) {
+        return;
+      }
     }
 
     this.voxels.set(key, {

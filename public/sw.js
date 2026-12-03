@@ -5,6 +5,7 @@ const PRECACHE_ASSETS = [
   './manifest.json',
   './icon-192.svg',
   './icon-512.svg'
+  /*__BUILT_ASSETS__*/
 ];
 
 self.addEventListener('install', (event) => {

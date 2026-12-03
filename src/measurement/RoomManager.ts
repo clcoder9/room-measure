@@ -15,6 +15,11 @@ import {
   formatVolume
 } from './math';
 import { MeasurementVisuals } from './MeasurementVisuals';
+import {
+  deleteRoomFromIDB,
+  loadAllRoomsFromIDB,
+  saveRoomToIDB
+} from '../storage/RoomStorage';
 
 export type { FurnitureBox, SurfaceTextureEntry, SurfaceTextureMode, WallOpening } from '../scan/ScanTypes';
 
@@ -69,6 +74,7 @@ export interface RoomMetrics {
 
 export interface RoomExportData {
   appName: string;
+  name?: string;
   timestamp: string;
   unitSystem: UnitSystem;
   metrics: {
@@ -107,6 +113,7 @@ export interface SavedRoomRecord {
   ceilingCoordinate: { x: number; y: number; z: number } | null;
   openings: WallOpening[];
   furniture?: FurnitureBox[];
+  surfaceTextures?: SurfaceTextureEntry[];
   metrics: {
     floorAreaSqMeters: number;
     freeFloorAreaSqMeters?: number;
@@ -147,6 +154,8 @@ export class RoomManager {
     effectiveReticlePos: null
   };
   private lastLiveDistance: number = 0;
+  private roomName: string = 'Living Room';
+  private savedRoomsCache: SavedRoomRecord[] = [];
 
   private visuals: MeasurementVisuals;
   private onStateChangeCallback?: (metrics: RoomMetrics) => void;
@@ -161,6 +170,57 @@ export class RoomManager {
       }
     } catch {
       // Ignore storage failures
+    }
+    this.savedRoomsCache = this.readLegacyLocalStorageRooms();
+    void this.hydrateStorageFromIDB();
+  }
+
+  private readLegacyLocalStorageRooms(): SavedRoomRecord[] {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_ROOMS);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as SavedRoomRecord[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private async hydrateStorageFromIDB(): Promise<void> {
+    const idbRooms = await loadAllRoomsFromIDB();
+    const byId = new Map<string, SavedRoomRecord>();
+    for (const r of idbRooms) {
+      if (r && typeof r.id === 'string') {
+        byId.set(r.id, r);
+      }
+    }
+    const migrated: SavedRoomRecord[] = [];
+    for (const r of this.savedRoomsCache) {
+      if (r && typeof r.id === 'string' && !byId.has(r.id)) {
+        byId.set(r.id, r);
+        migrated.push(r);
+      }
+    }
+    for (const r of migrated) {
+      await saveRoomToIDB(r);
+    }
+    if (byId.size > 0) {
+      const merged = Array.from(byId.values()).sort((a, b) =>
+        (b.timestamp || '').localeCompare(a.timestamp || '')
+      );
+      this.savedRoomsCache = merged.slice(0, 50);
+      this.notifyState();
+    }
+  }
+
+  public getRoomName(): string {
+    return this.roomName;
+  }
+
+  public setRoomName(name: string): void {
+    const trimmed = name.trim();
+    if (trimmed) {
+      this.roomName = trimmed;
     }
   }
 
@@ -288,6 +348,64 @@ export class RoomManager {
     this.openings = this.openings.filter((o) => o.id !== id);
     this.syncVisuals();
     this.notifyState();
+  }
+
+  public findDefaultWallPlacement(
+    type: 'door' | 'window',
+    widthMeters: number
+  ): { wallIndex?: number; offsetAlongWallMeters?: number; sillHeightMeters: number } {
+    const sillHeightMeters = type === 'window' ? 0.9 : 0;
+    if (!this.isFloorClosed || this.floorPoints.length < 3) {
+      return { sillHeightMeters };
+    }
+
+    const n = this.floorPoints.length;
+    const round2 = (v: number) => Math.round(v * 100) / 100;
+
+    for (let i = 0; i < n; i++) {
+      const p1 = this.floorPoints[i];
+      const p2 = this.floorPoints[(i + 1) % n];
+      const wallLen = calculateHorizontalDistance(p1, p2);
+      if (wallLen < widthMeters + 0.1) continue;
+
+      const existing = this.openings
+        .filter((o) => o.wallIndex === i && o.offsetAlongWallMeters !== undefined)
+        .map((o) => ({
+          s0: o.offsetAlongWallMeters!,
+          s1: o.offsetAlongWallMeters! + o.widthMeters
+        }));
+
+      const overlaps = (candStart: number) => {
+        const candEnd = candStart + widthMeters;
+        return existing.some((ex) => candStart < ex.s1 + 0.08 && candEnd > ex.s0 - 0.08);
+      };
+
+      const centered = (wallLen - widthMeters) * 0.5;
+      if (!overlaps(centered)) {
+        return {
+          wallIndex: i,
+          offsetAlongWallMeters: round2(centered),
+          sillHeightMeters
+        };
+      }
+
+      for (let off = 0.1; off <= wallLen - widthMeters - 0.1 + 1e-4; off += 0.1) {
+        if (!overlaps(off)) {
+          return {
+            wallIndex: i,
+            offsetAlongWallMeters: round2(off),
+            sillHeightMeters
+          };
+        }
+      }
+    }
+
+    const wall0Len = calculateHorizontalDistance(this.floorPoints[0], this.floorPoints[1]);
+    return {
+      wallIndex: 0,
+      offsetAlongWallMeters: Math.max(0, round2((wall0Len - widthMeters) * 0.5)),
+      sillHeightMeters
+    };
   }
 
   public getFurniture(): FurnitureBox[] {
@@ -597,8 +715,36 @@ export class RoomManager {
 
       if (this.orthoSnapEnabled) {
         const snap = snapToOrthogonal(pPrev, pCorner, point, 6);
+        let finalPoint = snap.point;
+
+        if (snap.snapped && snap.angleDeg === 90 && this.floorPoints.length >= 3) {
+          const p0 = this.floorPoints[0];
+          const p1 = this.floorPoints[1];
+          const dx = snap.point.x - pCorner.x;
+          const dz = snap.point.z - pCorner.z;
+          const len = Math.hypot(dx, dz);
+          if (len >= 0.05) {
+            const ux = dx / len;
+            const uz = dz / len;
+            const tClose = (p0.x - pCorner.x) * ux + (p0.z - pCorner.z) * uz;
+            if (tClose > 0.1) {
+              const aligned = new THREE.Vector3(
+                pCorner.x + ux * tClose,
+                snap.point.y,
+                pCorner.z + uz * tClose
+              );
+              if (
+                calculateHorizontalDistance(aligned, snap.point) <= 0.25 &&
+                Math.abs(calculateInteriorAngleDeg(aligned, p0, p1) - 90) <= 6
+              ) {
+                finalPoint = aligned;
+              }
+            }
+          }
+        }
+
         return {
-          point: snap.point,
+          point: finalPoint,
           isSnappedToStart: false,
           isOrthoSnapped: snap.snapped,
           liveAngleDeg: snap.angleDeg
@@ -697,14 +843,14 @@ export class RoomManager {
   /**
    * Fine-tunes an existing floor corner's horizontal position (used by interactive 2D plan editor).
    */
-  public updateFloorPoint(index: number, newX: number, newZ: number): void {
+  public updateFloorPoint(index: number, newX: number, newZ: number, finalize = false): void {
     if (index < 0 || index >= this.floorPoints.length) return;
     this.floorPoints[index].x = newX;
     this.floorPoints[index].z = newZ;
     this.furnitureFootprintDirty = true;
 
-    // Clamp positioned openings on affected wall segments
-    if (this.isFloorClosed && this.floorPoints.length >= 3) {
+    // Only clamp positioned openings once drag finalizes so transient drags do not shrink widths
+    if (finalize && this.isFloorClosed && this.floorPoints.length >= 3) {
       const n = this.floorPoints.length;
       for (const op of this.openings) {
         if (op.wallIndex === undefined) continue;
@@ -712,14 +858,17 @@ export class RoomManager {
           const p1 = this.floorPoints[op.wallIndex];
           const p2 = this.floorPoints[(op.wallIndex + 1) % n];
           const wallLen = calculateHorizontalDistance(p1, p2);
-          if (op.widthMeters > wallLen) {
-            op.widthMeters = Math.max(0.2, Math.round(wallLen * 100) / 100);
-          }
           if (op.offsetAlongWallMeters !== undefined) {
             op.offsetAlongWallMeters = Math.max(
               0,
               Math.min(Math.max(0, wallLen - op.widthMeters), op.offsetAlongWallMeters)
             );
+          }
+          if (op.widthMeters > wallLen) {
+            op.widthMeters = Math.max(0.2, Math.round(wallLen * 100) / 100);
+            if (op.offsetAlongWallMeters !== undefined) {
+              op.offsetAlongWallMeters = 0;
+            }
           }
         }
       }
@@ -987,6 +1136,91 @@ export class RoomManager {
     return Math.min(floorArea, Math.round(coveredCells * cellSize * cellSize * 100) / 100);
   }
 
+  private calculateEffectiveOpeningsArea(wallHeight: number): number {
+    if (this.openings.length === 0) return 0;
+
+    let totalArea = 0;
+    const maxH = wallHeight > 0 ? wallHeight : Infinity;
+    const byWall = new Map<number, { s0: number; s1: number; y0: number; y1: number }[]>();
+    const hasClosedWalls = this.isFloorClosed && this.floorPoints.length >= 3;
+    const n = this.floorPoints.length;
+
+    for (const o of this.openings) {
+      if (
+        !hasClosedWalls ||
+        o.wallIndex === undefined ||
+        o.offsetAlongWallMeters === undefined ||
+        o.wallIndex < 0 ||
+        o.wallIndex >= n
+      ) {
+        const effH = wallHeight > 0 ? Math.min(o.heightMeters, wallHeight) : o.heightMeters;
+        totalArea += o.widthMeters * effH;
+        continue;
+      }
+
+      const p1 = this.floorPoints[o.wallIndex];
+      const p2 = this.floorPoints[(o.wallIndex + 1) % n];
+      const wallLen = calculateHorizontalDistance(p1, p2);
+      const s0 = Math.max(0, Math.min(wallLen, o.offsetAlongWallMeters));
+      const s1 = Math.max(s0, Math.min(wallLen, s0 + o.widthMeters));
+      const sill = Math.max(0, o.sillHeightMeters ?? 0);
+      const y0 = Math.min(maxH, sill);
+      const y1 = Math.min(maxH, y0 + o.heightMeters);
+      if (s1 - s0 <= 1e-4 || y1 - y0 <= 1e-4) continue;
+
+      const list = byWall.get(o.wallIndex);
+      if (list) list.push({ s0, s1, y0, y1 });
+      else byWall.set(o.wallIndex, [{ s0, s1, y0, y1 }]);
+    }
+
+    for (const rects of byWall.values()) {
+      if (rects.length === 1) {
+        const r = rects[0];
+        totalArea += (r.s1 - r.s0) * (r.y1 - r.y0);
+        continue;
+      }
+      const xsSet = new Set<number>();
+      for (const r of rects) {
+        xsSet.add(r.s0);
+        xsSet.add(r.s1);
+      }
+      const xs = Array.from(xsSet).sort((a, b) => a - b);
+      for (let i = 0; i < xs.length - 1; i++) {
+        const x0 = xs[i];
+        const x1 = xs[i + 1];
+        if (x1 - x0 <= 1e-6) continue;
+        const xMid = (x0 + x1) * 0.5;
+
+        const yIntervals: [number, number][] = [];
+        for (const r of rects) {
+          if (r.s0 <= xMid && r.s1 >= xMid) {
+            yIntervals.push([r.y0, r.y1]);
+          }
+        }
+        if (yIntervals.length === 0) continue;
+        yIntervals.sort((a, b) => a[0] - b[0]);
+
+        let mergedH = 0;
+        let curStart = yIntervals[0][0];
+        let curEnd = yIntervals[0][1];
+        for (let k = 1; k < yIntervals.length; k++) {
+          const [ys, ye] = yIntervals[k];
+          if (ys <= curEnd) {
+            if (ye > curEnd) curEnd = ye;
+          } else {
+            mergedH += curEnd - curStart;
+            curStart = ys;
+            curEnd = ye;
+          }
+        }
+        mergedH += curEnd - curStart;
+        totalArea += (x1 - x0) * mergedH;
+      }
+    }
+
+    return Math.round(totalArea * 10000) / 10000;
+  }
+
   public getMetrics(liveDistance: number = this.lastLiveDistance): RoomMetrics {
     const area = this.floorPoints.length >= 3 ? calculateShoelaceArea(this.floorPoints) : 0;
     if (this.furnitureFootprintDirty) {
@@ -1004,10 +1238,7 @@ export class RoomManager {
     }
     const volume = area > 0 && height > 0 ? calculateVolume(area, height) : 0;
     const grossWallArea = perimeter > 0 && height > 0 ? perimeter * height : 0;
-    const openingsArea = this.openings.reduce(
-      (sum, o) => sum + o.widthMeters * o.heightMeters,
-      0
-    );
+    const openingsArea = this.calculateEffectiveOpeningsArea(height);
     const netWallArea = grossWallArea > 0 ? Math.max(0, grossWallArea - openingsArea) : 0;
 
     return {
@@ -1055,6 +1286,7 @@ export class RoomManager {
     const metrics = this.getMetrics();
     return {
       appName: 'SpatialMeasure AR PWA',
+      name: this.roomName,
       timestamp: new Date().toISOString(),
       unitSystem: this.unitSystem,
       metrics: {
@@ -1250,6 +1482,9 @@ export class RoomManager {
     this.notifyState();
 
     const roomName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : undefined;
+    if (roomName) {
+      this.roomName = roomName;
+    }
     return { ok: true, roomName };
   }
 
@@ -1501,24 +1736,35 @@ export class RoomManager {
   }
 
   /**
-   * LocalStorage Multi-Room History
+   * IndexedDB + LocalStorage Multi-Room History
    */
   public getSavedRooms(): SavedRoomRecord[] {
+    return this.savedRoomsCache.slice();
+  }
+
+  private persistCacheToLocalStorage(records: SavedRoomRecord[]): boolean {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_ROOMS);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
+      localStorage.setItem(STORAGE_KEY_ROOMS, JSON.stringify(records));
+      return true;
     } catch {
-      return [];
+      try {
+        const stripped = records.map(({ surfaceTextures: _st, ...rest }) => rest);
+        localStorage.setItem(STORAGE_KEY_ROOMS, JSON.stringify(stripped));
+      } catch {
+        // Ignore storage quota issues
+      }
+      return false;
     }
   }
 
-  public saveCurrentRoom(name: string): SavedRoomRecord {
+  public async saveCurrentRoom(name: string): Promise<{ record: SavedRoomRecord; ok: boolean }> {
     const metrics = this.getMetrics();
+    const resolvedName = name.trim() || `Room ${this.savedRoomsCache.length + 1}`;
+    this.roomName = resolvedName;
+
     const record: SavedRoomRecord = {
       id: `room-${Date.now()}`,
-      name: name.trim() || `Room ${this.getSavedRooms().length + 1}`,
+      name: resolvedName,
       timestamp: new Date().toISOString(),
       floorCoordinates: this.floorPoints.map((p) => ({
         x: parseFloat(p.x.toFixed(4)),
@@ -1534,6 +1780,7 @@ export class RoomManager {
         : null,
       openings: this.getOpenings(),
       furniture: this.getFurniture(),
+      surfaceTextures: this.getSurfaceTextures(),
       metrics: {
         floorAreaSqMeters: metrics.floorArea,
         freeFloorAreaSqMeters: metrics.freeFloorArea,
@@ -1544,20 +1791,19 @@ export class RoomManager {
       }
     };
 
-    const existing = this.getSavedRooms();
-    existing.unshift(record);
-    try {
-      localStorage.setItem(STORAGE_KEY_ROOMS, JSON.stringify(existing.slice(0, 50)));
-    } catch {
-      // Ignore storage quota issues
-    }
-    return record;
+    const nextCache = [record, ...this.savedRoomsCache.filter((r) => r.id !== record.id)].slice(0, 50);
+    this.savedRoomsCache = nextCache;
+
+    const lsFullOk = this.persistCacheToLocalStorage(nextCache);
+    const idbOk = await saveRoomToIDB(record);
+    return { record, ok: idbOk || lsFullOk };
   }
 
   public loadSavedRoom(id: string): boolean {
-    const found = this.getSavedRooms().find((r) => r.id === id);
+    const found = this.savedRoomsCache.find((r) => r.id === id);
     if (!found) return false;
 
+    this.roomName = found.name || 'Loaded Room';
     this.floorPoints = found.floorCoordinates.map((c) => new THREE.Vector3(c.x, c.y, c.z));
     this.ceilingPoint = found.ceilingCoordinate
       ? new THREE.Vector3(found.ceilingCoordinate.x, found.ceilingCoordinate.y, found.ceilingCoordinate.z)
@@ -1567,6 +1813,13 @@ export class RoomManager {
       ? found.furniture.map((f) => ({ ...f, centerXZ: [f.centerXZ[0], f.centerXZ[1]] }))
       : [];
     this.surfaceTextures.clear();
+    if (Array.isArray(found.surfaceTextures)) {
+      for (const t of found.surfaceTextures) {
+        if (t && typeof t.surfaceKey === 'string' && typeof t.dataUrl === 'string') {
+          this.surfaceTextures.set(t.surfaceKey, { ...t });
+        }
+      }
+    }
     this.furnitureFootprintDirty = true;
     this.openingMarkState = {
       active: false,
@@ -1595,11 +1848,8 @@ export class RoomManager {
   }
 
   public deleteSavedRoom(id: string): void {
-    const remaining = this.getSavedRooms().filter((r) => r.id !== id);
-    try {
-      localStorage.setItem(STORAGE_KEY_ROOMS, JSON.stringify(remaining));
-    } catch {
-      // Ignore storage failures
-    }
+    this.savedRoomsCache = this.savedRoomsCache.filter((r) => r.id !== id);
+    this.persistCacheToLocalStorage(this.savedRoomsCache);
+    void deleteRoomFromIDB(id);
   }
 }

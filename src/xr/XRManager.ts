@@ -49,6 +49,8 @@ export class XRManager {
   private spikeModeActive = false;
   private autoScanActive = false;
   private suppressSessionEndCallback = false;
+  private sessionHasDepth = false;
+  private hasCompletedARSessionOnce = false;
 
   private isSimulatedMode = false;
   private orbitControls: OrbitControls | null = null;
@@ -174,6 +176,14 @@ export class XRManager {
     return this.isSimulatedMode;
   }
 
+  public isSessionDepthActiveOrSupported(): boolean {
+    return this.sessionHasDepth;
+  }
+
+  private syncSceneVisualVisibility(): void {
+    this.visuals.visible = !this.autoScanActive && !this.spikeModeActive;
+  }
+
   public setAutoScanActive(active: boolean): void {
     this.autoScanActive = active;
     if (active) {
@@ -189,6 +199,7 @@ export class XRManager {
       this.scanController.reset();
       this.spikeVisuals.setSimKitchenVisible(false);
     }
+    this.syncSceneVisualVisibility();
   }
 
   public isSpikeModeActive(): boolean {
@@ -202,6 +213,7 @@ export class XRManager {
       this.scanController.stop();
     }
     this.spikeVisuals.setActive(active, this.isSimulatedMode);
+    this.syncSceneVisualVisibility();
     if (active && this.sensorSpikeProbe.getSessionInfo().mode === 'inactive') {
       if (this.xrSession) {
         this.sensorSpikeProbe.startSession({
@@ -366,8 +378,17 @@ export class XRManager {
       throw new Error('WebXR is not supported on this browser or platform.');
     }
 
+    // Clear stale world coordinates from prior AR/viewer sessions so points don't float at mismatched origins
+    if (!this.suppressSessionEndCallback && this.roomManager.getFloorPoints().length > 0) {
+      if (this.hasCompletedARSessionOnce && this.roomManager.getFloorPoints().length >= 3) {
+        await this.roomManager.saveCurrentRoom(this.roomManager.getRoomName() || 'Auto-Saved Room');
+      }
+      this.roomManager.reset();
+    }
+
     // Restore WebXR rendering if coming back from simulator mode
     this.isSimulatedMode = false;
+    this.sessionHasDepth = false;
     this.cleanupSimulatorArtifacts();
     this.renderer.xr.enabled = true;
 
@@ -433,6 +454,13 @@ export class XRManager {
       }
 
       this.xrSession = session;
+      const extSession = session as unknown as {
+        enabledFeatures?: string[];
+        depthUsage?: string;
+      };
+      this.sessionHasDepth =
+        negotiationAttempt <= 2 &&
+        Boolean(extSession.enabledFeatures?.includes('depth-sensing') || extSession.depthUsage);
 
       // Safely probe reference space support: ARCore on phones typically supports 'local', not 'local-floor'
       let activeRefSpace: XRReferenceSpace | null = null;
@@ -477,6 +505,7 @@ export class XRManager {
         this.scanController.stop();
         this.scanController.reset();
       }
+      this.syncSceneVisualVisibility();
       this.notifyStatus('AR active. Point camera at floor.');
 
       if (this.onSessionStarted) {
@@ -534,6 +563,7 @@ export class XRManager {
       this.scanController.stop();
       this.scanController.reset();
     }
+    this.syncSceneVisualVisibility();
 
     this.notifyStatus('3D Viewer active. Left-click to pin, drag to orbit.');
 
@@ -889,11 +919,16 @@ export class XRManager {
     this.cancelHitTestSource();
     this.xrSession = null;
     this.xrRefSpace = null;
+    this.sessionHasDepth = false;
+    if (!this.suppressSessionEndCallback) {
+      this.hasCompletedARSessionOnce = true;
+    }
     this.reticle.visible = false;
     this.reticle.setSnapped(false);
     this.spikeVisuals.setActive(false, false);
     this.scanController.stop();
     this.scanController.reset();
+    this.syncSceneVisualVisibility();
     this.renderer.setAnimationLoop(null);
     this.notifyStatus('AR session ended.');
 
