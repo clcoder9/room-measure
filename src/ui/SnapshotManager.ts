@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PURE_2D_FLOORPLAN_MODE } from '../config/features';
 import { RoomManager } from '../measurement/RoomManager';
 import { XRManager } from '../xr/XRManager';
 import { formatArea, formatDistance, formatVolume } from '../measurement/math';
@@ -98,7 +99,7 @@ export class SnapshotManager {
     ctx.fillStyle = '#94a3b8';
     ctx.font = `${Math.round(topBarHeight * 0.22)}px system-ui, -apple-system, sans-serif`;
     ctx.fillText(
-      `3D Schematic Snapshot • ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+      `${PURE_2D_FLOORPLAN_MODE ? '2D Floor Plan Snapshot' : '3D Schematic Snapshot'} • ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
       24,
       topBarHeight * 0.72
     );
@@ -177,28 +178,51 @@ export class SnapshotManager {
     ctx.fill();
     ctx.stroke();
 
-    const cols = [
-      {
-        label: 'FLOOR AREA',
-        val: floorArea > 0 ? formatArea(floorArea, unitSystem, false) : '--',
-        highlight: true
-      },
-      {
-        label: 'ROOM VOLUME',
-        val: volume > 0 ? formatVolume(volume, unitSystem, false) : '--',
-        highlight: true
-      },
-      {
-        label: 'CEILING HEIGHT',
-        val: ceilingHeight > 0 ? formatDistance(ceilingHeight, unitSystem) : '--',
-        highlight: false
-      },
-      {
-        label: 'PERIMETER',
-        val: perimeter > 0 ? formatDistance(perimeter, unitSystem) : '--',
-        highlight: false
-      }
-    ];
+    const cols = PURE_2D_FLOORPLAN_MODE
+      ? [
+          {
+            label: 'FLOOR AREA',
+            val: floorArea > 0 ? formatArea(floorArea, unitSystem, false) : '--',
+            highlight: true
+          },
+          {
+            label: 'PERIMETER',
+            val: perimeter > 0 ? formatDistance(perimeter, unitSystem) : '--',
+            highlight: true
+          },
+          {
+            label: 'CORNERS',
+            val: floorPts.length > 0 ? String(floorPts.length) : '--',
+            highlight: false
+          },
+          {
+            label: 'UNITS',
+            val: unitSystem === 'imperial' ? 'IMPERIAL' : 'METRIC',
+            highlight: false
+          }
+        ]
+      : [
+          {
+            label: 'FLOOR AREA',
+            val: floorArea > 0 ? formatArea(floorArea, unitSystem, false) : '--',
+            highlight: true
+          },
+          {
+            label: 'ROOM VOLUME',
+            val: volume > 0 ? formatVolume(volume, unitSystem, false) : '--',
+            highlight: true
+          },
+          {
+            label: 'CEILING HEIGHT',
+            val: ceilingHeight > 0 ? formatDistance(ceilingHeight, unitSystem) : '--',
+            highlight: false
+          },
+          {
+            label: 'PERIMETER',
+            val: perimeter > 0 ? formatDistance(perimeter, unitSystem) : '--',
+            highlight: false
+          }
+        ];
 
     const colWidth = cardWidth / 4;
     cols.forEach((col, idx) => {
@@ -262,20 +286,22 @@ export class SnapshotManager {
       ctx.fill();
     }
 
-    for (const f of furniture) {
-      const fx = toX(f.centerXZ[0]);
-      const fy = toY(f.centerXZ[1]);
-      const fw = f.widthMeters * scale;
-      const fd = f.depthMeters * scale;
-      ctx.save();
-      ctx.translate(fx, fy);
-      ctx.rotate(f.yawRad);
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.25)';
-      ctx.strokeStyle = '#34d399';
-      ctx.lineWidth = 1.2;
-      ctx.fillRect(-fw * 0.5, -fd * 0.5, fw, fd);
-      ctx.strokeRect(-fw * 0.5, -fd * 0.5, fw, fd);
-      ctx.restore();
+    if (!PURE_2D_FLOORPLAN_MODE) {
+      for (const f of furniture) {
+        const fx = toX(f.centerXZ[0]);
+        const fy = toY(f.centerXZ[1]);
+        const fw = f.widthMeters * scale;
+        const fd = f.depthMeters * scale;
+        ctx.save();
+        ctx.translate(fx, fy);
+        ctx.rotate(f.yawRad);
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.25)';
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 1.2;
+        ctx.fillRect(-fw * 0.5, -fd * 0.5, fw, fd);
+        ctx.strokeRect(-fw * 0.5, -fd * 0.5, fw, fd);
+        ctx.restore();
+      }
     }
 
     ctx.strokeStyle = '#00f2fe';
@@ -290,7 +316,7 @@ export class SnapshotManager {
     }
     ctx.stroke();
 
-    if (isClosed && points.length >= 3 && openings.length > 0) {
+    if (!PURE_2D_FLOORPLAN_MODE && isClosed && points.length >= 3 && openings.length > 0) {
       for (const op of openings) {
         if (op.wallIndex === undefined || op.offsetAlongWallMeters === undefined) continue;
         const p1 = points[op.wallIndex];

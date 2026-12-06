@@ -1215,6 +1215,24 @@ dialog::backdrop {
   padding: 0 2px;
 }
 
+.minimap-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.minimap-action-btn {
+  padding: 0.16rem 0.45rem;
+  font-size: 0.68rem;
+  min-block-size: 24px;
+  min-inline-size: 0;
+}
+
+.minimap-action-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
 .minimap-toggle {
   background: transparent;
   border: none;

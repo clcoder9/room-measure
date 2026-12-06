@@ -130,11 +130,12 @@ export class FurnitureDetector {
       const ny = v.sumNy / nLen;
       if (ny >= -0.25) continue;
 
-      const py = v.sumY / v.hits;
+      const invW = 1 / Math.max(1e-6, v.sumWeight);
+      const py = v.wSumY * invW;
       if (py <= shell.floorY + 0.85) continue;
 
-      const px = v.sumX / v.hits;
-      const pz = v.sumZ / v.hits;
+      const px = v.wSumX * invW;
+      const pz = v.wSumZ * invW;
       const u = px * ux + pz * uz;
       const vv = px * vx + pz * vz;
       const cu = Math.floor((u - uMin) / cellM);
@@ -171,10 +172,10 @@ export class FurnitureDetector {
 
     for (const v of grid.getVoxels()) {
       if (v.hits < 2) continue;
-      const invH = 1 / v.hits;
-      const px = v.sumX * invH;
-      const py = v.sumY * invH;
-      const pz = v.sumZ * invH;
+      const invW = 1 / Math.max(1e-6, v.sumWeight);
+      const px = v.wSumX * invW;
+      const py = v.wSumY * invW;
+      const pz = v.wSumZ * invW;
 
       const nLen = Math.hypot(v.sumNx, v.sumNy, v.sumNz) || 1;
       const ny = v.sumNy / nLen;

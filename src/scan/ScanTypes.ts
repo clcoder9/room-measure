@@ -60,6 +60,7 @@ export interface ScanStats {
   readinessPct: number;
   guidanceHint: string;
   rejectedHallucinationFrames?: number;
+  avgSigmaCm?: number;
 }
 
 export interface SerializedPlaneInput {
@@ -82,6 +83,7 @@ export interface DepthFramePayload {
   viewToWorld: Float32Array;
   cameraPos: [number, number, number];
   cameraForward: [number, number, number];
+  hitTestDistM?: number | null;
   planes: SerializedPlaneInput[];
 }
 

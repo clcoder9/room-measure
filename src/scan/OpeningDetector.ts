@@ -32,13 +32,13 @@ export class OpeningDetector {
     const voxels: WallVoxelSample[] = [];
     for (const v of grid.getVoxels()) {
       if (v.hits < 1) continue;
-      const invH = 1 / v.hits;
-      const y = v.sumY * invH;
+      const invW = 1 / Math.max(1e-6, v.sumWeight);
+      const y = v.wSumY * invW;
       if (y < shell.floorY - 0.05 || y > shell.floorY + wallH + 0.15) continue;
       voxels.push({
-        x: v.sumX * invH,
+        x: v.wSumX * invW,
         y,
-        z: v.sumZ * invH
+        z: v.wSumZ * invW
       });
     }
 

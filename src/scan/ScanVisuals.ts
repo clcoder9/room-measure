@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import {
+  ENABLE_AUTO_FURNITURE,
+  ENABLE_AUTO_OPENINGS,
+  PURE_2D_FLOORPLAN_MODE
+} from '../config/features';
 import { UnitSystem, formatDistance } from '../measurement/math';
 import { FurnitureBox, ShellEstimate, WallConfidenceLevel, WallOpening } from './ScanTypes';
 
@@ -160,11 +165,25 @@ export class ScanVisuals extends THREE.Group {
     if (!shell || !shell.valid || shell.cornersXZ.length < 3) return;
 
     const floorY = shell.floorY;
-    const topY = shell.ceilingY ?? shell.provisionalCeilingY;
-    const wallHeight = Math.max(0.5, topY - floorY);
-    const hasCeiling = shell.ceilingY !== null;
+    const topY = PURE_2D_FLOORPLAN_MODE ? floorY + 0.18 : (shell.ceilingY ?? shell.provisionalCeilingY);
+    const wallHeight = Math.max(0.18, topY - floorY);
+    const hasCeiling = !PURE_2D_FLOORPLAN_MODE && shell.ceilingY !== null;
 
-    // Floor polygon outline
+    // Translucent floor polygon fill + floor perimeter outline
+    if (PURE_2D_FLOORPLAN_MODE) {
+      const shape = new THREE.Shape();
+      shape.moveTo(shell.cornersXZ[0][0], shell.cornersXZ[0][1]);
+      for (let i = 1; i < shell.cornersXZ.length; i++) {
+        shape.lineTo(shell.cornersXZ[i][0], shell.cornersXZ[i][1]);
+      }
+      shape.closePath();
+      const floorGeo = new THREE.ShapeGeometry(shape);
+      floorGeo.rotateX(Math.PI / 2);
+      floorGeo.translate(0, floorY + 0.003, 0);
+      const floorMesh = new THREE.Mesh(floorGeo, this.wallFillMats.good);
+      this.wallsGroup.add(floorMesh);
+    }
+
     const floorVerts: THREE.Vector3[] = shell.cornersXZ.map(
       ([x, z]) => new THREE.Vector3(x, floorY + 0.005, z)
     );
@@ -178,7 +197,7 @@ export class ScanVisuals extends THREE.Group {
       const [x1, z1] = w.p1;
       const [x2, z2] = w.p2;
 
-      // Translucent wall quad
+      // Translucent wall quad (low 18cm baseboard strip in Pure 2D mode, full wall in 3D mode)
       const quadGeo = new THREE.BufferGeometry();
       const quadVerts = new Float32Array([
         x1, floorY, z1,
@@ -194,27 +213,32 @@ export class ScanVisuals extends THREE.Group {
       this.wallsGroup.add(quad);
 
       // Vertical corner edges + bottom edge
+      const pinTopY = PURE_2D_FLOORPLAN_MODE ? floorY + 0.25 : topY;
       const frameGeo = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(x1, floorY, z1),
         new THREE.Vector3(x2, floorY, z2),
         new THREE.Vector3(x2, floorY, z2),
-        new THREE.Vector3(x2, topY, z2),
+        new THREE.Vector3(x2, pinTopY, z2),
         new THREE.Vector3(x1, floorY, z1),
-        new THREE.Vector3(x1, topY, z1)
+        new THREE.Vector3(x1, pinTopY, z1)
       ]);
       const frameLines = new THREE.LineSegments(frameGeo, this.wallLineMats[w.confidence]);
       this.wallsGroup.add(frameLines);
 
-      // Top edge (solid cyan if ceiling detected, dashed confidence color if provisional)
+      // Top edge
       const topGeo = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(x1, topY, z1),
         new THREE.Vector3(x2, topY, z2)
       ]);
       const topLine = new THREE.Line(
         topGeo,
-        hasCeiling ? this.ceilingLockedMat : this.wallDashedMats[w.confidence]
+        PURE_2D_FLOORPLAN_MODE
+          ? this.wallLineMats[w.confidence]
+          : hasCeiling
+          ? this.ceilingLockedMat
+          : this.wallDashedMats[w.confidence]
       );
-      if (!hasCeiling) {
+      if (!PURE_2D_FLOORPLAN_MODE && !hasCeiling) {
         topLine.computeLineDistances();
       }
       this.wallsGroup.add(topLine);
@@ -222,90 +246,94 @@ export class ScanVisuals extends THREE.Group {
       // Wall label sprite
       const mx = (x1 + x2) * 0.5 + w.normal[0] * 0.08;
       const mz = (z1 + z2) * 0.5 + w.normal[1] * 0.08;
-      const my = floorY + Math.min(1.35, wallHeight * 0.5);
+      const my = PURE_2D_FLOORPLAN_MODE ? floorY + 0.35 : floorY + Math.min(1.35, wallHeight * 0.5);
       const label = `${formatDistance(w.lengthM, unitSystem)} • ±${w.sigmaCm.toFixed(1)}cm (${w.passCount}p)`;
       const sprite = this.createLabelSprite(label, CONFIDENCE_CSS[w.confidence]);
       sprite.position.set(mx, my, mz);
       this.wallsGroup.add(sprite);
     }
 
-    // Layer 2: Furniture silhouette boxes (rotation.y = -yawRad maps local +X/+Z to world u/v)
-    for (const box of furniture) {
-      const boxGeo = new THREE.BoxGeometry(box.widthMeters, box.heightMeters, box.depthMeters);
-      const boxMesh = new THREE.Mesh(boxGeo, this.furnitureFillMat);
-      boxMesh.position.set(box.centerXZ[0], floorY + box.heightMeters * 0.5, box.centerXZ[1]);
-      boxMesh.rotation.y = -box.yawRad;
-      this.wallsGroup.add(boxMesh);
+    // Layer 2: Furniture silhouette boxes (only when enabled)
+    if (ENABLE_AUTO_FURNITURE) {
+      for (const box of furniture) {
+        const boxGeo = new THREE.BoxGeometry(box.widthMeters, box.heightMeters, box.depthMeters);
+        const boxMesh = new THREE.Mesh(boxGeo, this.furnitureFillMat);
+        boxMesh.position.set(box.centerXZ[0], floorY + box.heightMeters * 0.5, box.centerXZ[1]);
+        boxMesh.rotation.y = -box.yawRad;
+        this.wallsGroup.add(boxMesh);
 
-      const edgesGeo = new THREE.EdgesGeometry(boxGeo);
-      const wire = new THREE.LineSegments(edgesGeo, this.furnitureLineMat);
-      wire.position.copy(boxMesh.position);
-      wire.rotation.y = -box.yawRad;
-      this.wallsGroup.add(wire);
+        const edgesGeo = new THREE.EdgesGeometry(boxGeo);
+        const wire = new THREE.LineSegments(edgesGeo, this.furnitureLineMat);
+        wire.position.copy(boxMesh.position);
+        wire.rotation.y = -box.yawRad;
+        this.wallsGroup.add(wire);
 
-      const dims = `${formatDistance(box.widthMeters, unitSystem)}×${formatDistance(box.depthMeters, unitSystem)}×${formatDistance(box.heightMeters, unitSystem)}`;
-      const fSprite = this.createLabelSprite(`${box.label} ${dims}`, '#34d399');
-      fSprite.scale.set(0.52, 0.115, 1);
-      fSprite.position.set(box.centerXZ[0], floorY + box.heightMeters + 0.12, box.centerXZ[1]);
-      this.wallsGroup.add(fSprite);
+        const dims = `${formatDistance(box.widthMeters, unitSystem)}×${formatDistance(box.depthMeters, unitSystem)}×${formatDistance(box.heightMeters, unitSystem)}`;
+        const fSprite = this.createLabelSprite(`${box.label} ${dims}`, '#34d399');
+        fSprite.scale.set(0.52, 0.115, 1);
+        fSprite.position.set(box.centerXZ[0], floorY + box.heightMeters + 0.12, box.centerXZ[1]);
+        this.wallsGroup.add(fSprite);
+      }
     }
 
-    // Layer 3: Auto-detected doors & windows anchored onto detected walls
-    for (const op of openings) {
-      if (op.wallIndex === undefined || op.offsetAlongWallMeters === undefined) continue;
-      const wall = shell.walls[op.wallIndex];
-      if (!wall) continue;
+    // Layer 3: Auto-detected doors & windows (only when enabled)
+    if (ENABLE_AUTO_OPENINGS) {
+      for (const op of openings) {
+        if (op.wallIndex === undefined || op.offsetAlongWallMeters === undefined) continue;
+        const wall = shell.walls[op.wallIndex];
+        if (!wall) continue;
 
-      const dx = wall.p2[0] - wall.p1[0];
-      const dz = wall.p2[1] - wall.p1[1];
-      const wLen = Math.hypot(dx, dz);
-      if (wLen < 0.05) continue;
-      const tx = dx / wLen;
-      const tz = dz / wLen;
+        const dx = wall.p2[0] - wall.p1[0];
+        const dz = wall.p2[1] - wall.p1[1];
+        const wLen = Math.hypot(dx, dz);
+        if (wLen < 0.05) continue;
+        const tx = dx / wLen;
+        const tz = dz / wLen;
 
-      const s0 = Math.max(0, Math.min(wLen, op.offsetAlongWallMeters));
-      const s1 = Math.max(s0 + 0.05, Math.min(wLen, s0 + op.widthMeters));
-      const sill = op.sillHeightMeters ?? 0;
-      const y0 = floorY + sill;
-      const y1 = y0 + op.heightMeters;
-      const offX = wall.normal[0] * 0.03;
-      const offZ = wall.normal[1] * 0.03;
+        const s0 = Math.max(0, Math.min(wLen, op.offsetAlongWallMeters));
+        const s1 = Math.max(s0 + 0.05, Math.min(wLen, s0 + op.widthMeters));
+        const sill = op.sillHeightMeters ?? 0;
+        const y0 = floorY + sill;
+        const y1 = y0 + op.heightMeters;
+        const offX = wall.normal[0] * 0.03;
+        const offZ = wall.normal[1] * 0.03;
 
-      const ax = wall.p1[0] + tx * s0 + offX;
-      const az = wall.p1[1] + tz * s0 + offZ;
-      const bx = wall.p1[0] + tx * s1 + offX;
-      const bz = wall.p1[1] + tz * s1 + offZ;
+        const ax = wall.p1[0] + tx * s0 + offX;
+        const az = wall.p1[1] + tz * s0 + offZ;
+        const bx = wall.p1[0] + tx * s1 + offX;
+        const bz = wall.p1[1] + tz * s1 + offZ;
 
-      const quadGeo = new THREE.BufferGeometry();
-      quadGeo.setAttribute(
-        'position',
-        new THREE.BufferAttribute(
-          new Float32Array([ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y0, az, bx, y1, bz, ax, y1, az]),
-          3
-        )
-      );
-      this.wallsGroup.add(new THREE.Mesh(quadGeo, this.openingFillMat));
+        const quadGeo = new THREE.BufferGeometry();
+        quadGeo.setAttribute(
+          'position',
+          new THREE.BufferAttribute(
+            new Float32Array([ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y0, az, bx, y1, bz, ax, y1, az]),
+            3
+          )
+        );
+        this.wallsGroup.add(new THREE.Mesh(quadGeo, this.openingFillMat));
 
-      const frameGeo = new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(ax, y0, az),
-        new THREE.Vector3(bx, y0, bz),
-        new THREE.Vector3(bx, y0, bz),
-        new THREE.Vector3(bx, y1, bz),
-        new THREE.Vector3(bx, y1, bz),
-        new THREE.Vector3(ax, y1, az),
-        new THREE.Vector3(ax, y1, az),
-        new THREE.Vector3(ax, y0, az)
-      ]);
-      const mat = op.type === 'door' ? this.doorLineMat : this.windowLineMat;
-      this.wallsGroup.add(new THREE.LineSegments(frameGeo, mat));
+        const frameGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(ax, y0, az),
+          new THREE.Vector3(bx, y0, bz),
+          new THREE.Vector3(bx, y0, bz),
+          new THREE.Vector3(bx, y1, bz),
+          new THREE.Vector3(bx, y1, bz),
+          new THREE.Vector3(ax, y1, az),
+          new THREE.Vector3(ax, y1, az),
+          new THREE.Vector3(ax, y0, az)
+        ]);
+        const mat = op.type === 'door' ? this.doorLineMat : this.windowLineMat;
+        this.wallsGroup.add(new THREE.LineSegments(frameGeo, mat));
 
-      const opSprite = this.createLabelSprite(
-        `${op.type === 'door' ? '🚪' : '🪟'} ${formatDistance(op.widthMeters, unitSystem)}×${formatDistance(op.heightMeters, unitSystem)}`,
-        op.type === 'door' ? '#fbbf24' : '#38bdf8'
-      );
-      opSprite.scale.set(0.46, 0.105, 1);
-      opSprite.position.set((ax + bx) * 0.5 + wall.normal[0] * 0.08, (y0 + y1) * 0.5, (az + bz) * 0.5 + wall.normal[1] * 0.08);
-      this.wallsGroup.add(opSprite);
+        const opSprite = this.createLabelSprite(
+          `${op.type === 'door' ? '🚪' : '🪟'} ${formatDistance(op.widthMeters, unitSystem)}×${formatDistance(op.heightMeters, unitSystem)}`,
+          op.type === 'door' ? '#fbbf24' : '#38bdf8'
+        );
+        opSprite.scale.set(0.46, 0.105, 1);
+        opSprite.position.set((ax + bx) * 0.5 + wall.normal[0] * 0.08, (y0 + y1) * 0.5, (az + bz) * 0.5 + wall.normal[1] * 0.08);
+        this.wallsGroup.add(opSprite);
+      }
     }
   }
 

@@ -163,6 +163,13 @@ export class SpikeVisuals extends THREE.Group {
     addSurface(new THREE.BoxGeometry(0.6, 0.9, 1.8), [-1.9, 0.45, -0.5], [0, 0, 0], furnitureMat, furnitureEdgeMat);
     // Fridge (0.7m x 1.85m x 0.7m) in SW corner
     addSurface(new THREE.BoxGeometry(0.7, 1.85, 0.7), [-1.85, 0.925, 1.1], [0, 0, 0], furnitureMat, furnitureEdgeMat);
+    // Freestanding Dining Table (1.3m x 0.8m tabletop at y=0.74..0.78m with 4 legs) for over/under ray testing
+    addSurface(new THREE.BoxGeometry(1.3, 0.04, 0.8), [0.35, 0.76, -0.15], [0, 0, 0], furnitureMat, furnitureEdgeMat);
+    const legGeo = new THREE.BoxGeometry(0.05, 0.74, 0.05);
+    addSurface(legGeo, [-0.25, 0.37, -0.50], [0, 0, 0], furnitureMat, furnitureEdgeMat);
+    addSurface(legGeo, [0.95, 0.37, -0.50], [0, 0, 0], furnitureMat, furnitureEdgeMat);
+    addSurface(legGeo, [-0.25, 0.37, 0.20], [0, 0, 0], furnitureMat, furnitureEdgeMat);
+    addSurface(legGeo, [0.95, 0.37, 0.20], [0, 0, 0], furnitureMat, furnitureEdgeMat);
   }
 
   public setActive(active: boolean, isSimulator: boolean): void {

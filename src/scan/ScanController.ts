@@ -235,7 +235,8 @@ export class ScanController {
     frame: XRFrame,
     refSpace: XRReferenceSpace,
     camera: THREE.Camera,
-    timestamp: number
+    timestamp: number,
+    hitWorldPos: THREE.Vector3 | null = null
   ): void {
     if (!this.active || this.paused) return;
     if (timestamp - this.lastSampleTime < SAMPLE_INTERVAL_MS) return;
@@ -284,6 +285,17 @@ export class ScanController {
     camera.getWorldPosition(this.camPosScratch);
     camera.getWorldDirection(this.camDirScratch);
 
+    let hitTestDistM: number | null = null;
+    if (hitWorldPos) {
+      const opticalDist =
+        (hitWorldPos.x - this.camPosScratch.x) * this.camDirScratch.x +
+        (hitWorldPos.y - this.camPosScratch.y) * this.camDirScratch.y +
+        (hitWorldPos.z - this.camPosScratch.z) * this.camDirScratch.z;
+      if (Number.isFinite(opticalDist) && opticalDist > 0.15) {
+        hitTestDistM = opticalDist;
+      }
+    }
+
     const planes = this.serializeDetectedPlanes(frame, refSpace);
     const transferables: Transferable[] = [
       depthBuffer,
@@ -306,6 +318,7 @@ export class ScanController {
       viewToWorld,
       cameraPos: [this.camPosScratch.x, this.camPosScratch.y, this.camPosScratch.z],
       cameraForward: [this.camDirScratch.x, this.camDirScratch.y, this.camDirScratch.z],
+      hitTestDistM,
       planes
     };
 

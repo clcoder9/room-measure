@@ -1,3 +1,4 @@
+import { ENABLE_CEILING_AND_VOLUME } from '../config/features';
 import type {
   DetectedWallSegment,
   ScanStats,
@@ -14,6 +15,9 @@ interface WallPeak {
   weight: number;
   voxelCount: number;
   upperWallHits: number;
+  baseboardHits: number;
+  inlierPasses: number;
+  inlierPassMask: number;
 }
 
 interface UVWallVoxel {
@@ -24,6 +28,7 @@ interface UVWallVoxel {
   nv: number;
   weight: number;
   viewpointMask: number;
+  isBaseboard: boolean;
 }
 
 interface DirectedGridEdge {
@@ -31,7 +36,19 @@ interface DirectedGridEdge {
   dir: number;
 }
 
-const OCC_CELL = FREE_CELL_SIZE; // 0.10 m
+interface AxisLine {
+  coord: number;
+  fromPeak: boolean;
+  weight: number;
+  inlierPasses: number;
+  upperHits: number;
+  baseboardHits: number;
+  perpMin: number;
+  perpMax: number;
+  side: '+' | '-' | 'bound';
+}
+
+const OCC_CELL = FREE_CELL_SIZE; // 0.08 m
 
 export function pointInPolygonXZ(
   x: number,
@@ -73,6 +90,10 @@ function perimeter2D(pts: [number, number][]): number {
   return p;
 }
 
+function round1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
 function round2(v: number): number {
   return Math.round(v * 100) / 100;
 }
@@ -104,7 +125,6 @@ function mergeCollinearOrtho(pts: [number, number][]): [number, number][] {
       }
       const cross = Math.abs(d1u * d2v - d1v * d2u) / (len1 * len2);
       if (cross < 0.02) {
-        // Collinear (180 deg) or 0-deg foldback
         changed = true;
         continue;
       }
@@ -154,7 +174,6 @@ function simplifyOrthogonalLoop(rawPts: [number, number][], minStepM = 0.28): [n
     const dot = vPrevX * vNextX + vPrevY * vNextY;
 
     if (dot < 0) {
-      // U-turn spike/notch: drop pA and pB if removing doesn't drop below 4
       if (pts.length - 2 >= 4) {
         const filtered = pts.filter((_, idx) => idx !== iA && idx !== iB);
         pts = mergeCollinearOrtho(filtered);
@@ -162,12 +181,9 @@ function simplifyOrthogonalLoop(rawPts: [number, number][], minStepM = 0.28): [n
       }
     }
 
-    // Staircase step: align shorter flanking segment onto longer flanking segment's axis coord
     const isEdgeVertical = Math.abs(pB[0] - pA[0]) < Math.abs(pB[1] - pA[1]);
     if (lenPrev >= lenNext) {
-      // Keep pPrev->pA line, shift pB and pNext onto pA's perpendicular coordinate
       if (isEdgeVertical) {
-        // Short edge is vertical (changes Y), flanking edges are horizontal (constant Y)
         pB[1] = pA[1];
         pNext[1] = pA[1];
       } else {
@@ -189,7 +205,37 @@ function simplifyOrthogonalLoop(rawPts: [number, number][], minStepM = 0.28): [n
   return mergeCollinearOrtho(pts);
 }
 
+function computeTopologySignature(pts: [number, number][]): string {
+  const n = pts.length;
+  if (n < 3) return '';
+  let turns = '';
+  for (let i = 0; i < n; i++) {
+    const a = pts[(i - 1 + n) % n];
+    const b = pts[i];
+    const c = pts[(i + 1) % n];
+    const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+    turns += cross >= 0 ? '+' : '-';
+  }
+  return `${n}:${turns}`;
+}
+
 export class ShellEstimator {
+  private static lockedFloorY: number | null = null;
+  private static lockedYawRad: number | null = null;
+  private static activeTopologySig: string | null = null;
+  private static pendingTopologySig: string | null = null;
+  private static pendingTopologyCount = 0;
+  private static prevShell: ShellEstimate | null = null;
+
+  public static reset(): void {
+    this.lockedFloorY = null;
+    this.lockedYawRad = null;
+    this.activeTopologySig = null;
+    this.pendingTopologySig = null;
+    this.pendingTopologyCount = 0;
+    this.prevShell = null;
+  }
+
   public static estimateShell(grid: VoxelGrid): { shell: ShellEstimate; stats: ScanStats } {
     const camPos = grid.getLatestCamPos();
     const { floorY, floorConfidence, ceilingY, ceilingConfidence, provisionalCeilingY } =
@@ -217,7 +263,7 @@ export class ShellEstimator {
       perimeterM: 0
     };
 
-    if (wallVoxels.length < 35) {
+    if (wallVoxels.length < 25) {
       return {
         shell: emptyShell,
         stats: {
@@ -225,23 +271,24 @@ export class ShellEstimator {
           wallVoxelCount: wallVoxels.length,
           frameCount,
           distinctViewpoints,
-          readinessPct: Math.min(20, Math.round((wallVoxels.length / 35) * 20)),
+          readinessPct: Math.min(20, Math.round((wallVoxels.length / 25) * 20)),
           guidanceHint:
             rejectedHallucinationFrames >= 4
-              ? 'Plain featureless surface detected — include floor/wall corners or edges while moving slowly.'
-              : 'Pan slowly around the room walls and floor to start mapping.',
-          rejectedHallucinationFrames
+              ? 'Plain wall detected — aim slightly down at the floor-wall baseboard edge.'
+              : 'Pan slowly along the walls and floor-wall baseboard edge.',
+          rejectedHallucinationFrames,
+          avgSigmaCm: 9.9
         }
       };
     }
 
-    const yawRad = this.estimateManhattanYaw(wallVoxels, grid);
+    const yawRad = this.estimateManhattanYaw(wallVoxels, grid, floorY);
     const ux = Math.cos(yawRad);
     const uz = Math.sin(yawRad);
     const vx = -uz;
     const vz = ux;
 
-    // Project wall voxels into Manhattan (u, v) frame
+    // Project wall voxels into Manhattan (u, v) frame with Over/Under furniture rejection
     const uvVoxels: UVWallVoxel[] = [];
     const plusUVoxels: UVWallVoxel[] = [];
     const minusUVoxels: UVWallVoxel[] = [];
@@ -250,13 +297,30 @@ export class ShellEstimator {
 
     for (let i = 0; i < wallVoxels.length; i++) {
       const wv = wallVoxels[i];
-      const invH = 1 / wv.hits;
-      const px = wv.sumX * invH;
-      const py = wv.sumY * invH;
-      const pz = wv.sumZ * invH;
+      const invW = 1 / Math.max(1e-6, wv.sumWeight);
+      const px = wv.wSumX * invW;
+      const py = wv.wSumY * invW;
+      const pz = wv.wSumZ * invW;
       const nLen = Math.hypot(wv.sumNx, wv.sumNz) || 1;
       const nx = wv.sumNx / nLen;
       const nz = wv.sumNz / nLen;
+
+      // Over/Under furniture cancellation: if rays or camera passed behind a low/mid obstacle
+      // (Band 0 under a table/chair or Band 2 over a table/desk), it is interior furniture, not a wall.
+      if (py < floorY + 1.15 && !wv.isBaseboard) {
+        let occludedBehind = false;
+        const probes = [0.18, 0.30, 0.42];
+        for (let p = 0; p < probes.length; p++) {
+          const fc = grid.getFreeCellAtWorld(px - nx * probes[p], pz - nz * probes[p]);
+          if (!fc) continue;
+          const behindPasses = popcount32(fc.band2PassMask | fc.band0PassMask | fc.floorPassMask);
+          if (fc.traversed || behindPasses >= 2) {
+            occludedBehind = true;
+            break;
+          }
+        }
+        if (occludedBehind) continue;
+      }
 
       const u = px * ux + pz * uz;
       const v = px * vx + pz * vz;
@@ -270,14 +334,15 @@ export class ShellEstimator {
         nu,
         nv,
         weight: wv.sumWeight,
-        viewpointMask: wv.viewpointMask
+        viewpointMask: wv.viewpointMask,
+        isBaseboard: wv.isBaseboard
       };
       uvVoxels.push(item);
 
-      if (nu > 0.82) plusUVoxels.push(item);
-      else if (nu < -0.82) minusUVoxels.push(item);
-      else if (nv > 0.82) plusVVoxels.push(item);
-      else if (nv < -0.82) minusVVoxels.push(item);
+      if (nu > 0.80) plusUVoxels.push(item);
+      else if (nu < -0.80) minusUVoxels.push(item);
+      else if (nv > 0.80) plusVVoxels.push(item);
+      else if (nv < -0.80) minusVVoxels.push(item);
     }
 
     const plusUPeaks = this.extractWallPeaks(plusUVoxels, 'u', floorY);
@@ -285,7 +350,7 @@ export class ShellEstimator {
     const plusVPeaks = this.extractWallPeaks(plusVVoxels, 'v', floorY);
     const minusVPeaks = this.extractWallPeaks(minusVVoxels, 'v', floorY);
 
-    const cornersUV = this.extractManhattanPolygon(
+    let cornersUV = this.extractManhattanPolygon(
       grid,
       uvVoxels,
       ux,
@@ -308,14 +373,14 @@ export class ShellEstimator {
           distinctViewpoints,
           readinessPct: 25,
           guidanceHint: 'Keep panning across more walls to close the room perimeter.',
-          rejectedHallucinationFrames
+          rejectedHallucinationFrames,
+          avgSigmaCm: 9.9
         }
       };
     }
 
     // Ensure CCW winding in (u, v) so inward normal is (-dv, du)
     let orderedUV = signedArea2D(cornersUV) < 0 ? cornersUV.slice().reverse() : cornersUV.slice();
-    // Strip degenerate edges < 5cm so walls[i] stays strictly 1-to-1 with polygon edge i
     orderedUV = orderedUV.filter((pt, idx) => {
       const next = orderedUV[(idx + 1) % orderedUV.length];
       return Math.hypot(next[0] - pt[0], next[1] - pt[1]) >= 0.05;
@@ -331,12 +396,53 @@ export class ShellEstimator {
           distinctViewpoints,
           readinessPct: 25,
           guidanceHint: 'Keep panning across more walls to close the room perimeter.',
-          rejectedHallucinationFrames
+          rejectedHallucinationFrames,
+          avgSigmaCm: 9.9
         }
       };
     }
 
-    // Transform back to world XZ
+    // 3-cycle topology hysteresis to prevent corner flickering during live scanning
+    const candidateSig = computeTopologySignature(orderedUV);
+    if (this.prevShell !== null && this.prevShell.valid && this.activeTopologySig !== null) {
+      if (candidateSig !== this.activeTopologySig) {
+        if (candidateSig === this.pendingTopologySig) {
+          this.pendingTopologyCount++;
+        } else {
+          this.pendingTopologySig = candidateSig;
+          this.pendingTopologyCount = 1;
+        }
+        if (this.pendingTopologyCount < 3) {
+          // Hold previous stable topology while updating snapped wall coordinates
+          const prevUV: [number, number][] = this.prevShell.cornersXZ.map(([wx, wz]) => [
+            wx * ux + wz * uz,
+            wx * vx + wz * vz
+          ]);
+          const snappedPrev = this.snapEdgesToWallPeaks(
+            signedArea2D(prevUV) < 0 ? prevUV.reverse() : prevUV,
+            plusUPeaks,
+            minusUPeaks,
+            plusVPeaks,
+            minusVPeaks
+          );
+          if (snappedPrev.length >= 3 && Math.abs(signedArea2D(snappedPrev)) >= 0.8) {
+            orderedUV = snappedPrev;
+          }
+        } else {
+          this.activeTopologySig = candidateSig;
+          this.pendingTopologySig = null;
+          this.pendingTopologyCount = 0;
+        }
+      } else {
+        this.pendingTopologySig = null;
+        this.pendingTopologyCount = 0;
+      }
+    } else {
+      this.activeTopologySig = candidateSig;
+      this.pendingTopologySig = null;
+      this.pendingTopologyCount = 0;
+    }
+
     const cornersXZ: [number, number][] = orderedUV.map(([u, v]) => [
       round3(u * ux + v * vx),
       round3(u * uz + v * vz)
@@ -355,25 +461,31 @@ export class ShellEstimator {
           distinctViewpoints,
           readinessPct: 25,
           guidanceHint: 'Walk further into the room and sweep all 4 walls.',
-          rejectedHallucinationFrames
+          rejectedHallucinationFrames,
+          avgSigmaCm: 9.9
         }
       };
     }
 
-    // Score each wall segment against accumulated wall voxels
     const walls = this.scoreWallSegments(orderedUV, cornersXZ, uvVoxels, ux, uz, vx, vz);
 
     let readySum = 0;
     let lowestWall: DetectedWallSegment | null = null;
     let lowestScore = Infinity;
     let goodWalls = 0;
+    let sigmaSum = 0;
+    let sigmaCount = 0;
 
     for (const w of walls) {
       if (w.confidence === 'good') goodWalls++;
-      const covFactor = Math.min(1, w.coveragePct / 60);
+      if (w.sigmaCm < 9.9) {
+        sigmaSum += w.sigmaCm;
+        sigmaCount++;
+      }
+      const covFactor = Math.min(1, w.coveragePct / 55);
       const passFactor = Math.min(1, w.passCount / 3);
-      const sigFactor = Math.max(0, Math.min(1, 1 - (w.sigmaCm - 1.0) / 3.5));
-      const wallScore = 0.45 * covFactor + 0.35 * passFactor + 0.20 * sigFactor;
+      const sigFactor = Math.max(0, Math.min(1, 1 - (w.sigmaCm - 0.8) / 3.2));
+      const wallScore = 0.40 * covFactor + 0.40 * passFactor + 0.20 * sigFactor;
       readySum += wallScore;
       if (wallScore < lowestScore) {
         lowestScore = wallScore;
@@ -383,39 +495,41 @@ export class ShellEstimator {
 
     const wallReadyAvg = walls.length > 0 ? readySum / walls.length : 0;
     const floorBonus = floorConfidence >= 0.4 ? 0.1 : 0;
-    const ceilBonus = ceilingY !== null ? 0.1 : 0;
-    const readinessPct = Math.min(100, Math.round((wallReadyAvg * 0.8 + floorBonus + ceilBonus) * 100));
+    const baseScale = ENABLE_CEILING_AND_VOLUME ? 0.8 : 0.9;
+    const ceilBonus = ENABLE_CEILING_AND_VOLUME && ceilingY !== null ? 0.1 : 0;
+    const readinessPct = Math.min(100, Math.round((wallReadyAvg * baseScale + floorBonus + ceilBonus) * 100));
+    const avgSigmaCm = sigmaCount > 0 ? round1(sigmaSum / sigmaCount) : 9.9;
 
     let guidanceHint = 'Walk past each wall from another angle for higher accuracy.';
     if (goodWalls === walls.length && walls.length >= 3) {
-      guidanceHint =
-        ceilingY !== null
-          ? 'All walls high confidence! Tap Finish & Edit 3D Wireframe.'
-          : 'All walls locked! Tilt slightly toward wall-ceiling corner or finish now.';
+      guidanceHint = 'All walls locked at high precision! Tap Finish & Fine-Tune 2D Plan.';
     } else if (lowestWall) {
       if (lowestWall.coveragePct < 45) {
-        guidanceHint = `Scan Wall #${lowestWall.index + 1} (${lowestWall.lengthM.toFixed(1)}m) further — ${lowestWall.coveragePct.toFixed(0)}% covered.`;
+        guidanceHint = `Sweep Wall #${lowestWall.index + 1} (${lowestWall.lengthM.toFixed(2)}m) baseboard — ${lowestWall.coveragePct.toFixed(0)}% covered.`;
       } else if (lowestWall.passCount < 3) {
-        guidanceHint = `View Wall #${lowestWall.index + 1} from ${3 - lowestWall.passCount} more spot(s) to boost accuracy.`;
+        guidanceHint = `Scan Wall #${lowestWall.index + 1} from ${3 - lowestWall.passCount} more pass(es) to lock accuracy.`;
       } else {
-        guidanceHint = `Move closer to Wall #${lowestWall.index + 1} to tighten ±${lowestWall.sigmaCm.toFixed(1)}cm.`;
+        guidanceHint = `Pass closer to Wall #${lowestWall.index + 1} to tighten ±${lowestWall.sigmaCm.toFixed(1)}cm.`;
       }
     }
 
+    const finalShell: ShellEstimate = {
+      valid: true,
+      floorY: round3(floorY),
+      floorConfidence: round2(floorConfidence),
+      ceilingY: ceilingY !== null ? round3(ceilingY) : null,
+      ceilingConfidence: round2(ceilingConfidence),
+      provisionalCeilingY: round3(provisionalCeilingY),
+      yawRad,
+      cornersXZ,
+      walls,
+      floorAreaSqM,
+      perimeterM
+    };
+    this.prevShell = finalShell;
+
     return {
-      shell: {
-        valid: true,
-        floorY: round3(floorY),
-        floorConfidence: round2(floorConfidence),
-        ceilingY: ceilingY !== null ? round3(ceilingY) : null,
-        ceilingConfidence: round2(ceilingConfidence),
-        provisionalCeilingY: round3(provisionalCeilingY),
-        yawRad,
-        cornersXZ,
-        walls,
-        floorAreaSqM,
-        perimeterM
-      },
+      shell: finalShell,
       stats: {
         voxelCount,
         wallVoxelCount: wallVoxels.length,
@@ -423,7 +537,8 @@ export class ShellEstimator {
         distinctViewpoints,
         readinessPct,
         guidanceHint,
-        rejectedHallucinationFrames
+        rejectedHallucinationFrames,
+        avgSigmaCm
       }
     };
   }
@@ -440,16 +555,13 @@ export class ShellEstimator {
   } {
     const BIN = 0.02;
     const floorBins = new Map<number, number>();
-    const ceilBins = new Map<number, number>();
     let floorPlaneBestArea = 0;
-    let ceilPlaneBestArea = 0;
 
     for (const p of grid.getTrackedPlanes()) {
       if (p.orientation !== 'horizontal') continue;
-      if (p.centerY < camY - 0.45 && p.areaSqM >= 1.2) {
+      if (p.centerY < camY - 0.45 && p.areaSqM >= 1.0) {
         const b = Math.round(p.centerY / BIN);
-        const w = p.areaSqM * 120;
-        floorBins.set(b, (floorBins.get(b) ?? 0) + w);
+        floorBins.set(b, (floorBins.get(b) ?? 0) + p.areaSqM * 40);
         if (p.areaSqM > floorPlaneBestArea) floorPlaneBestArea = p.areaSqM;
       }
     }
@@ -459,11 +571,11 @@ export class ShellEstimator {
       if (v.hits < 2) continue;
       const nLen = Math.hypot(v.sumNx, v.sumNy, v.sumNz) || 1;
       const ny = v.sumNy / nLen;
-      const py = v.sumY / v.hits;
-      if (ny > 0.72 && py < camY - 0.45) {
+      const py = v.wSumY / Math.max(1e-6, v.sumWeight);
+      if (ny > 0.70 && py < camY - 0.45) {
         upVoxelCount++;
         const b = Math.round(py / BIN);
-        floorBins.set(b, (floorBins.get(b) ?? 0) + v.sumWeight);
+        floorBins.set(b, (floorBins.get(b) ?? 0) + v.sumWeight * 4);
       }
     }
 
@@ -471,10 +583,10 @@ export class ShellEstimator {
       for (const v of grid.getVoxels()) {
         const nLen = Math.hypot(v.sumNx, v.sumNy, v.sumNz) || 1;
         const ny = v.sumNy / nLen;
-        const py = v.sumY / v.hits;
-        if (ny > 0.72 && py < camY - 0.45) {
+        const py = v.wSumY / Math.max(1e-6, v.sumWeight);
+        if (ny > 0.70 && py < camY - 0.45) {
           const b = Math.round(py / BIN);
-          floorBins.set(b, (floorBins.get(b) ?? 0) + v.sumWeight);
+          floorBins.set(b, (floorBins.get(b) ?? 0) + v.sumWeight * 4);
         }
       }
     }
@@ -497,7 +609,7 @@ export class ShellEstimator {
       const sortedBins = Array.from(smoothed.keys()).sort((a, b) => a - b);
       let chosenBin = sortedBins[0];
       for (const b of sortedBins) {
-        if ((smoothed.get(b) ?? 0) >= maxW * 0.2) {
+        if ((smoothed.get(b) ?? 0) >= maxW * 0.25) {
           chosenBin = b;
           break;
         }
@@ -515,11 +627,32 @@ export class ShellEstimator {
       }
       if (wSum > 0) {
         floorY = ySum / wSum;
-        floorConfidence = Math.min(1, Math.max(floorPlaneBestArea >= 2.0 ? 0.9 : 0, wSum / 45));
+        floorConfidence = Math.min(1, Math.max(floorPlaneBestArea >= 2.0 ? 0.85 : 0, wSum / 50));
       }
     }
 
-    // Ceiling: fuse downward voxels + ceiling horizontal XRPlanes + wall-ceiling seam bins
+    if (this.lockedFloorY !== null && floorConfidence >= 0.35) {
+      if (Math.abs(floorY - this.lockedFloorY) <= 0.15) {
+        this.lockedFloorY = 0.85 * this.lockedFloorY + 0.15 * floorY;
+        floorY = this.lockedFloorY;
+      }
+    } else if (floorConfidence >= 0.45 && grid.getDistinctViewpoints() >= 2) {
+      this.lockedFloorY = floorY;
+    }
+
+    if (!ENABLE_CEILING_AND_VOLUME) {
+      return {
+        floorY,
+        floorConfidence,
+        ceilingY: null,
+        ceilingConfidence: 0,
+        provisionalCeilingY: floorY + 2.50
+      };
+    }
+
+    // Ceiling fallback when enabled
+    const ceilBins = new Map<number, number>();
+    let ceilPlaneBestArea = 0;
     for (const p of grid.getTrackedPlanes()) {
       if (p.orientation !== 'horizontal') continue;
       if (p.centerY > floorY + 1.85 && p.centerY < floorY + 4.2 && p.areaSqM >= 0.8) {
@@ -528,34 +661,19 @@ export class ShellEstimator {
         if (p.areaSqM > ceilPlaneBestArea) ceilPlaneBestArea = p.areaSqM;
       }
     }
-
     for (const v of grid.getVoxels()) {
       if (v.hits < 2) continue;
       const nLen = Math.hypot(v.sumNx, v.sumNy, v.sumNz) || 1;
       const ny = v.sumNy / nLen;
-      const py = v.sumY / v.hits;
+      const py = v.wSumY / Math.max(1e-6, v.sumWeight);
       if (ny < -0.70 && py > floorY + 1.85 && py < floorY + 4.2) {
         const b = Math.round(py / BIN);
         ceilBins.set(b, (ceilBins.get(b) ?? 0) + v.sumWeight);
       }
     }
 
-    // Seam bins
-    const seamBins = grid.getCeilingSeamBins();
-    for (const [b, hits] of seamBins) {
-      const y = b * BIN;
-      if (y >= floorY + 1.90 && y <= floorY + 3.80) {
-        const localHits =
-          (seamBins.get(b - 1) ?? 0) + hits + (seamBins.get(b + 1) ?? 0);
-        if (localHits >= 16) {
-          ceilBins.set(b, (ceilBins.get(b) ?? 0) + hits * 0.65);
-        }
-      }
-    }
-
     let ceilingY: number | null = null;
     let ceilingConfidence = 0;
-
     if (ceilBins.size > 0) {
       let bestBin = 0;
       let bestW = 0;
@@ -569,7 +687,6 @@ export class ShellEstimator {
           bestBin = b;
         }
       }
-
       if (bestW >= 9 || ceilPlaneBestArea >= 0.8) {
         let wSum = 0;
         let ySum = 0;
@@ -602,29 +719,37 @@ export class ShellEstimator {
     floorY: number,
     provisionalCeilingY: number
   ): VoxelCell[] {
-    const minY = floorY + 0.12;
+    const minY = floorY - 0.04;
     const maxY = provisionalCeilingY - 0.05;
     const out: VoxelCell[] = [];
 
     for (const v of grid.getVoxels()) {
-      if (v.hits < 2) continue;
-      const py = v.sumY / v.hits;
+      if (v.hits < 2 && !v.isBaseboard) continue;
+      const py = v.wSumY / Math.max(1e-6, v.sumWeight);
       if (py < minY || py > maxY) continue;
+      if (v.isBaseboard) {
+        out.push(v);
+        continue;
+      }
       const nLen = Math.hypot(v.sumNx, v.sumNy, v.sumNz) || 1;
       const ny = v.sumNy / nLen;
-      if (Math.abs(ny) < 0.35) {
+      if (Math.abs(ny) < 0.36 && py >= floorY + 0.04) {
         out.push(v);
       }
     }
 
-    if (out.length < 35) {
+    if (out.length < 25) {
       out.length = 0;
       for (const v of grid.getVoxels()) {
-        const py = v.sumY / v.hits;
+        const py = v.wSumY / Math.max(1e-6, v.sumWeight);
         if (py < minY || py > maxY) continue;
+        if (v.isBaseboard) {
+          out.push(v);
+          continue;
+        }
         const nLen = Math.hypot(v.sumNx, v.sumNy, v.sumNz) || 1;
         const ny = v.sumNy / nLen;
-        if (Math.abs(ny) < 0.35) {
+        if (Math.abs(ny) < 0.36 && py >= floorY + 0.04) {
           out.push(v);
         }
       }
@@ -633,7 +758,11 @@ export class ShellEstimator {
     return out;
   }
 
-  private static estimateManhattanYaw(wallVoxels: VoxelCell[], grid: VoxelGrid): number {
+  private static estimateManhattanYaw(
+    wallVoxels: VoxelCell[],
+    grid: VoxelGrid,
+    floorY: number
+  ): number {
     const hist = new Float64Array(90);
 
     for (let i = 0; i < wallVoxels.length; i++) {
@@ -641,7 +770,10 @@ export class ShellEstimator {
       const ang = Math.atan2(v.sumNz, v.sumNx);
       const deg = (((ang * 180) / Math.PI) % 90 + 90) % 90;
       const bin = Math.floor(deg) % 90;
-      hist[bin] += v.sumWeight;
+      const py = v.wSumY / Math.max(1e-6, v.sumWeight);
+      const passes = Math.max(1, popcount32(v.viewpointMask));
+      const bandBoost = v.isBaseboard || py > floorY + 1.15 ? 1.5 : 1.0;
+      hist[bin] += v.sumWeight * passes * bandBoost;
     }
 
     for (const p of grid.getTrackedPlanes()) {
@@ -649,7 +781,7 @@ export class ShellEstimator {
         const ang = Math.atan2(p.normalXZ[1], p.normalXZ[0]);
         const deg = (((ang * 180) / Math.PI) % 90 + 90) % 90;
         const bin = Math.floor(deg) % 90;
-        hist[bin] += p.areaSqM * 80;
+        hist[bin] += p.areaSqM * 60;
       }
     }
 
@@ -676,7 +808,24 @@ export class ShellEstimator {
     const denom = 2 * (y1 - 2 * y2 + y3);
     const delta = Math.abs(denom) > 1e-9 ? Math.max(-0.5, Math.min(0.5, (y1 - y3) / denom)) : 0;
     const peakDeg = (((peakIdx + 0.5 + delta) % 90) + 90) % 90;
-    return (peakDeg * Math.PI) / 180;
+    const rawMod90Rad = (peakDeg * Math.PI) / 180;
+
+    if (this.lockedYawRad !== null) {
+      const halfPi = Math.PI * 0.5;
+      const k = Math.round((this.lockedYawRad - rawMod90Rad) / halfPi);
+      const unwrapped = rawMod90Rad + k * halfPi;
+      const diff = unwrapped - this.lockedYawRad;
+      if (Math.abs(diff) < (6 * Math.PI) / 180) {
+        this.lockedYawRad += Math.max(-0.004, Math.min(0.004, diff * 0.25));
+      }
+      return this.lockedYawRad;
+    }
+
+    if (wallVoxels.length >= 45 && grid.getDistinctViewpoints() >= 2) {
+      this.lockedYawRad = rawMod90Rad;
+    }
+
+    return rawMod90Rad;
   }
 
   private static extractWallPeaks(
@@ -684,17 +833,94 @@ export class ShellEstimator {
     primaryAxis: 'u' | 'v',
     floorY: number
   ): WallPeak[] {
-    if (familyVoxels.length < 6) return [];
+    if (familyVoxels.length < 4) return [];
 
+    // 1. Aggregate into (10cm tangent slot, passBit) buckets so lingering frames in one spot
+    // cannot outvote independent passes.
+    interface SlotPassAgg {
+      perpBin: number;
+      passBit: number;
+      sumCW: number;
+      sumW: number;
+      hasUpper: boolean;
+      hasBaseboard: boolean;
+    }
+    const slotPasses = new Map<number, SlotPassAgg>();
+
+    for (let i = 0; i < familyVoxels.length; i++) {
+      const wv = familyVoxels[i];
+      const coord = primaryAxis === 'u' ? wv.u : wv.v;
+      const perp = primaryAxis === 'u' ? wv.v : wv.u;
+      const perpBin = Math.floor(perp / 0.10);
+      const mask = wv.viewpointMask >>> 0;
+      const nBits = Math.max(1, popcount32(mask));
+      const wShare = wv.weight / nBits;
+      const isUpper = wv.y > floorY + 1.15;
+
+      if (mask === 0) {
+        const key = (perpBin + 2048) * 32;
+        let agg = slotPasses.get(key);
+        if (!agg) {
+          agg = { perpBin, passBit: 1, sumCW: 0, sumW: 0, hasUpper: false, hasBaseboard: false };
+          slotPasses.set(key, agg);
+        }
+        agg.sumCW += coord * wv.weight;
+        agg.sumW += wv.weight;
+        if (isUpper) agg.hasUpper = true;
+        if (wv.isBaseboard) agg.hasBaseboard = true;
+        continue;
+      }
+
+      for (let b = 0; b < 32; b++) {
+        const bit = (1 << b) >>> 0;
+        if ((mask & bit) === 0) continue;
+        const key = (perpBin + 2048) * 32 + b;
+        let agg = slotPasses.get(key);
+        if (!agg) {
+          agg = { perpBin, passBit: bit, sumCW: 0, sumW: 0, hasUpper: false, hasBaseboard: false };
+          slotPasses.set(key, agg);
+        }
+        agg.sumCW += coord * wShare;
+        agg.sumW += wShare;
+        if (isUpper) agg.hasUpper = true;
+        if (wv.isBaseboard) agg.hasBaseboard = true;
+      }
+    }
+
+    const entries: {
+      coord: number;
+      weight: number;
+      perpBin: number;
+      passBit: number;
+      hasUpper: boolean;
+      hasBaseboard: boolean;
+    }[] = [];
+
+    for (const agg of slotPasses.values()) {
+      if (agg.sumW <= 0) continue;
+      entries.push({
+        coord: agg.sumCW / agg.sumW,
+        weight: Math.min(1.5, agg.sumW),
+        perpBin: agg.perpBin,
+        passBit: agg.passBit,
+        hasUpper: agg.hasUpper,
+        hasBaseboard: agg.hasBaseboard
+      });
+    }
+
+    if (entries.length < 3) return [];
+
+    // 2. Build 2cm pass-weighted histogram to locate candidate peaks
     const BIN = 0.02;
     const hist = new Map<number, number>();
     let minBin = Infinity;
     let maxBin = -Infinity;
 
-    for (let i = 0; i < familyVoxels.length; i++) {
-      const c = primaryAxis === 'u' ? familyVoxels[i].u : familyVoxels[i].v;
-      const b = Math.round(c / BIN);
-      hist.set(b, (hist.get(b) ?? 0) + familyVoxels[i].weight);
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const b = Math.round(e.coord / BIN);
+      const boost = e.hasUpper || e.hasBaseboard ? 1.25 : 1.0;
+      hist.set(b, (hist.get(b) ?? 0) + e.weight * boost);
       if (b < minBin) minBin = b;
       if (b > maxBin) maxBin = b;
     }
@@ -731,42 +957,96 @@ export class ShellEstimator {
       }
     }
 
+    // 3. Kernel Mode + Tukey Biweight M-Estimator (8cm cutoff) per peak
+    const TUKEY_C = 0.08;
     const peaks: WallPeak[] = [];
+
     for (const cb of chosenBins) {
       const roughCoord = cb * BIN;
-      let wSum = 0;
-      let cSum = 0;
-      let perpMin = Infinity;
-      let perpMax = -Infinity;
-      let count = 0;
-      let upperHits = 0;
-      const perpBins = new Set<number>();
+      const local = entries.filter((e) => Math.abs(e.coord - roughCoord) <= 0.22);
+      if (local.length < 3) continue;
 
-      for (let i = 0; i < familyVoxels.length; i++) {
-        const wv = familyVoxels[i];
-        const coord = primaryAxis === 'u' ? wv.u : wv.v;
-        if (Math.abs(coord - roughCoord) > 0.12) continue;
-        const perp = primaryAxis === 'u' ? wv.v : wv.u;
-
-        wSum += wv.weight;
-        cSum += wv.weight * coord;
-        if (perp < perpMin) perpMin = perp;
-        if (perp > perpMax) perpMax = perp;
-        perpBins.add(Math.floor(perp / 0.2));
-        if (wv.y > floorY + 0.95) upperHits++;
-        count++;
+      // Kernel mode (bandwidth 3cm) across 2cm grid
+      let bestModeCoord = roughCoord;
+      let bestModeDensity = -1;
+      for (let mBin = cb - 10; mBin <= cb + 10; mBin++) {
+        const mc = mBin * BIN;
+        let density = 0;
+        for (let i = 0; i < local.length; i++) {
+          const dist = Math.abs(local[i].coord - mc);
+          if (dist < 0.035) {
+            const k = 1 - dist / 0.035;
+            density += local[i].weight * k;
+          }
+        }
+        if (density > bestModeDensity) {
+          bestModeDensity = density;
+          bestModeCoord = mc;
+        }
       }
 
-      const spanM = perpBins.size * 0.2;
-      if (count >= 6 && spanM >= 0.35 && wSum > 0) {
+      // 3 iterations of Tukey Biweight IRLS
+      let cHat = bestModeCoord;
+      for (let iter = 0; iter < 3; iter++) {
+        let wSum = 0;
+        let cSum = 0;
+        for (let i = 0; i < local.length; i++) {
+          const r = local[i].coord - cHat;
+          const ar = Math.abs(r);
+          if (ar >= TUKEY_C) continue;
+          const u = r / TUKEY_C;
+          const tukeyW = local[i].weight * (1 - u * u) * (1 - u * u);
+          wSum += tukeyW;
+          cSum += tukeyW * local[i].coord;
+        }
+        if (wSum > 1e-6) {
+          cHat = cSum / wSum;
+        }
+      }
+
+      let inlierWeight = 0;
+      let inlierPassMask = 0;
+      let perpMin = Infinity;
+      let perpMax = -Infinity;
+      let upperHits = 0;
+      let baseboardHits = 0;
+      let inlierCount = 0;
+      const perpBins = new Set<number>();
+
+      for (let i = 0; i < local.length; i++) {
+        const e = local[i];
+        const ar = Math.abs(e.coord - cHat);
+        if (ar >= TUKEY_C) continue;
+        const u = ar / TUKEY_C;
+        const tukeyW = e.weight * (1 - u * u) * (1 - u * u);
+        if (tukeyW <= 0) continue;
+
+        inlierCount++;
+        inlierWeight += tukeyW;
+        inlierPassMask = (inlierPassMask | e.passBit) >>> 0;
+        perpBins.add(e.perpBin);
+        const p0 = e.perpBin * 0.10;
+        const p1 = p0 + 0.10;
+        if (p0 < perpMin) perpMin = p0;
+        if (p1 > perpMax) perpMax = p1;
+        if (e.hasUpper) upperHits++;
+        if (e.hasBaseboard) baseboardHits++;
+      }
+
+      const spanM = perpBins.size * 0.10;
+      const inlierPasses = popcount32(inlierPassMask);
+      if (inlierCount >= 3 && spanM >= 0.25 && inlierWeight > 0) {
         peaks.push({
-          coord: cSum / wSum,
+          coord: cHat,
           perpMin,
           perpMax,
           spanM,
-          weight: wSum,
-          voxelCount: count,
-          upperWallHits: upperHits
+          weight: inlierWeight,
+          voxelCount: inlierCount,
+          upperWallHits: upperHits,
+          baseboardHits,
+          inlierPasses,
+          inlierPassMask
         });
       }
     }
@@ -786,20 +1066,26 @@ export class ShellEstimator {
     plusVPeaks: WallPeak[],
     minusVPeaks: WallPeak[]
   ): [number, number][] {
-    // Compute UV bounds across freeCells + wallVoxels
+    const distinctViewpoints = grid.getDistinctViewpoints();
+    const minScore = distinctViewpoints >= 2 ? 1.15 : 0.50;
+
     let uMin = Infinity;
     let uMax = -Infinity;
     let vMin = Infinity;
     let vMax = -Infinity;
 
-    const freeUVs: { u: number; v: number; traversed: boolean }[] = [];
+    const freeUVs: { u: number; v: number; traversed: boolean; floorPasses: number }[] = [];
     for (const fc of grid.getFreeCells()) {
-      if (!fc.traversed && fc.freeHits < 2) continue;
+      const floorPasses = popcount32(fc.floorPassMask);
+      const rayPasses = popcount32(fc.band0PassMask | fc.band1PassMask | fc.band2PassMask);
+      const score = (fc.traversed ? 10 : 0) + floorPasses * 1.8 + rayPasses * 1.1;
+      if (score < minScore) continue;
+
       const wx = (fc.kx + 0.5) * OCC_CELL;
       const wz = (fc.kz + 0.5) * OCC_CELL;
       const u = wx * ux + wz * uz;
       const v = wx * vx + wz * vz;
-      freeUVs.push({ u, v, traversed: fc.traversed });
+      freeUVs.push({ u, v, traversed: fc.traversed, floorPasses });
       if (u < uMin) uMin = u;
       if (u > uMax) uMax = u;
       if (v < vMin) vMin = v;
@@ -816,19 +1102,19 @@ export class ShellEstimator {
       if (v > vMax) vMax = v;
     }
 
-    // Pad by 0.60 m so border flood-fill always starts outside
-    uMin -= 0.6;
-    vMin -= 0.6;
-    uMax += 0.6;
-    vMax += 0.6;
+    uMin -= 0.50;
+    vMin -= 0.50;
+    uMax += 0.50;
+    vMax += 0.50;
 
     const maxSpan = Math.max(uMax - uMin, vMax - vMin);
-    const cellM = maxSpan > 23.0 ? maxSpan / 230 : OCC_CELL;
-    const cols = Math.min(250, Math.max(8, Math.ceil((uMax - uMin) / cellM)));
-    const rows = Math.min(250, Math.max(8, Math.ceil((vMax - vMin) / cellM)));
+    const cellM = maxSpan > 22.0 ? maxSpan / 260 : OCC_CELL;
+    const cols = Math.min(280, Math.max(8, Math.ceil((uMax - uMin) / cellM)));
+    const rows = Math.min(280, Math.max(8, Math.ceil((vMax - vMin) / cellM)));
     const total = cols * rows;
     let occ = new Uint8Array(total);
     const travCount = new Uint16Array(total);
+    const seedMask = new Uint8Array(total);
 
     for (let i = 0; i < freeUVs.length; i++) {
       const cu = Math.floor((freeUVs[i].u - uMin) / cellM);
@@ -836,50 +1122,16 @@ export class ShellEstimator {
       if (cu >= 1 && cu < cols - 1 && cv >= 1 && cv < rows - 1) {
         const idx = cv * cols + cu;
         occ[idx] = 1;
-        if (freeUVs[i].traversed) travCount[idx]++;
-      }
-    }
-
-    // Rasterize tracked horizontal floor XRPlane interiors so featureless floor patches connect cleanly
-    const estFloorY = grid.getEstimatedFloorY();
-    for (const p of grid.getTrackedPlanes()) {
-      if (p.orientation !== 'horizontal' || p.areaSqM < 1.0 || p.worldVertices.length < 9) {
-        continue;
-      }
-      if (estFloorY !== null && Math.abs(p.centerY - estFloorY) > 0.12) continue;
-
-      const verts = p.worldVertices;
-      const polyUV: [number, number][] = [];
-      let pUMin = Infinity;
-      let pUMax = -Infinity;
-      let pVMin = Infinity;
-      let pVMax = -Infinity;
-      for (let i = 0; i < verts.length; i += 3) {
-        const u = verts[i] * ux + verts[i + 2] * uz;
-        const v = verts[i] * vx + verts[i + 2] * vz;
-        polyUV.push([u, v]);
-        if (u < pUMin) pUMin = u;
-        if (u > pUMax) pUMax = u;
-        if (v < pVMin) pVMin = v;
-        if (v > pVMax) pVMax = v;
-      }
-
-      const cu0 = Math.max(1, Math.floor((pUMin - uMin) / cellM));
-      const cu1 = Math.min(cols - 2, Math.floor((pUMax - uMin) / cellM));
-      const cv0 = Math.max(1, Math.floor((pVMin - vMin) / cellM));
-      const cv1 = Math.min(rows - 2, Math.floor((pVMax - vMin) / cellM));
-      for (let cv = cv0; cv <= cv1; cv++) {
-        const cellV = vMin + (cv + 0.5) * cellM;
-        for (let cu = cu0; cu <= cu1; cu++) {
-          const cellU = uMin + (cu + 0.5) * cellM;
-          if (pointInPolygonXZ(cellU, cellV, polyUV)) {
-            occ[cv * cols + cu] = 1;
-          }
+        if (freeUVs[i].traversed) {
+          travCount[idx]++;
+          seedMask[idx] = 1;
+        } else if (freeUVs[i].floorPasses >= 2) {
+          seedMask[idx] = 1;
         }
       }
     }
 
-    // Morphological close (3x3 dilate then 3x3 erode) to eliminate rotation moire holes
+    // Morphological close (3x3 dilate then erode) to remove rotation moire holes
     const dilated = new Uint8Array(total);
     for (let r = 1; r < rows - 1; r++) {
       for (let c = 1; c < cols - 1; c++) {
@@ -909,20 +1161,64 @@ export class ShellEstimator {
     }
     occ = closed;
 
-    // Expand behind wall-adjacent cabinets/furniture toward outer wall peaks
-    this.expandMaskToOuterWalls(occ, cols, rows, uMin, vMin, cellM, plusUPeaks, minusUPeaks, plusVPeaks, minusVPeaks);
+    // Trim narrow untraversed doorway/window protrusions outside strong wall peaks
+    this.closeUntraversedDoorwayNecks(
+      occ,
+      travCount,
+      cols,
+      rows,
+      uMin,
+      vMin,
+      cellM,
+      plusUPeaks,
+      minusUPeaks,
+      plusVPeaks,
+      minusVPeaks
+    );
 
-    // Trim narrow untraversed doorway protrusions outside strong perimeter wall peaks
-    this.closeUntraversedDoorwayNecks(occ, travCount, cols, rows, uMin, vMin, cellM, plusUPeaks, minusUPeaks, plusVPeaks, minusVPeaks);
+    // Flood-fill interior from traversed + multi-pass floor seeds, blocked by strong wall barriers
+    this.floodKeepReachableInterior(
+      occ,
+      seedMask,
+      travCount,
+      cols,
+      rows,
+      uMin,
+      vMin,
+      cellM,
+      plusUPeaks,
+      minusUPeaks,
+      plusVPeaks,
+      minusVPeaks
+    );
 
-    // Flood-fill exterior from borders and fill interior islands < 2.5 m^2
-    const maxHoleCells = Math.max(16, Math.round(2.5 / (cellM * cellM)));
+    const maxHoleCells = Math.max(16, Math.round(3.5 / (cellM * cellM)));
     this.fillSmallInteriorHoles(occ, cols, rows, maxHoleCells);
 
-    // Keep single 4-connected component containing most camera trajectory cells (or largest)
+    // Solve exact polygon using the Orthogonal Wall-Line Arrangement before collapsing
+    // disconnected occ blobs (e.g. if user scanned from separate spots around a table).
+    const arranged = this.solveWallLineArrangement(
+      occ,
+      travCount,
+      cols,
+      rows,
+      uMin,
+      vMin,
+      cellM,
+      distinctViewpoints,
+      plusUPeaks,
+      minusUPeaks,
+      plusVPeaks,
+      minusVPeaks
+    );
+
+    if (arranged.length >= 4 && Math.abs(signedArea2D(arranged)) >= 0.8) {
+      return arranged;
+    }
+
     this.keepMainComponent(occ, travCount, cols, rows);
 
-    // Multi-pass diagonal checkerboard cleanup so boundary tracing has no ambiguous pinch leaks
+    // Fallback: trace cleaned occ directly during early bootstrap frames
     for (let pass = 0; pass < 8; pass++) {
       let changed = false;
       for (let r = 1; r < rows - 2; r++) {
@@ -946,14 +1242,9 @@ export class ShellEstimator {
     const rawLoopUV = this.traceBoundaryLoop(occ, cols, rows, uMin, vMin, cellM);
     if (rawLoopUV.length < 4) return [];
 
-    let simplified = simplifyOrthogonalLoop(rawLoopUV, 0.42);
+    let simplified = simplifyOrthogonalLoop(rawLoopUV, 0.36);
     if (simplified.length < 4) return [];
-
-    // Ensure CCW before snapping edges to signed wall peaks
-    if (signedArea2D(simplified) < 0) {
-      simplified.reverse();
-    }
-
+    if (signedArea2D(simplified) < 0) simplified.reverse();
     simplified = this.snapEdgesToWallPeaks(
       simplified,
       plusUPeaks,
@@ -961,12 +1252,13 @@ export class ShellEstimator {
       plusVPeaks,
       minusVPeaks
     );
-
     return simplifyOrthogonalLoop(simplified, 0.30);
   }
 
-  private static expandMaskToOuterWalls(
+  private static floodKeepReachableInterior(
     occ: Uint8Array,
+    seedMask: Uint8Array,
+    travCount: Uint16Array,
     cols: number,
     rows: number,
     uMin: number,
@@ -977,123 +1269,482 @@ export class ShellEstimator {
     plusVPeaks: WallPeak[],
     minusVPeaks: WallPeak[]
   ): void {
-    const MAX_GAP_CELLS = Math.max(2, Math.round(0.80 / cellM)); // 0.80 m cabinet/furniture depth
+    // Build thin wall barrier mask for strong confirmed walls so single-pass leaks cannot bleed past
+    const wallBarrier = new Uint8Array(cols * rows);
+    const markU = (peaks: WallPeak[], offsetSign: number) => {
+      for (const pk of peaks) {
+        if (pk.inlierPasses < 2 && pk.spanM < 0.9) continue;
+        const cu = Math.max(1, Math.min(cols - 2, Math.floor((pk.coord - offsetSign * 0.04 - uMin) / cellM)));
+        const cv0 = Math.max(1, Math.floor((pk.perpMin - vMin) / cellM));
+        const cv1 = Math.min(rows - 2, Math.ceil((pk.perpMax - vMin) / cellM));
+        for (let cv = cv0; cv <= cv1; cv++) {
+          const idx = cv * cols + cu;
+          if (travCount[idx] === 0) wallBarrier[idx] = 1;
+        }
+      }
+    };
+    const markV = (peaks: WallPeak[], offsetSign: number) => {
+      for (const pk of peaks) {
+        if (pk.inlierPasses < 2 && pk.spanM < 0.9) continue;
+        const cv = Math.max(1, Math.min(rows - 2, Math.floor((pk.coord - offsetSign * 0.04 - vMin) / cellM)));
+        const cu0 = Math.max(1, Math.floor((pk.perpMin - uMin) / cellM));
+        const cu1 = Math.min(cols - 2, Math.ceil((pk.perpMax - uMin) / cellM));
+        for (let cu = cu0; cu <= cu1; cu++) {
+          const idx = cv * cols + cu;
+          if (travCount[idx] === 0) wallBarrier[idx] = 1;
+        }
+      }
+    };
+    markU(plusUPeaks, 1);
+    markU(minusUPeaks, -1);
+    markV(plusVPeaks, 1);
+    markV(minusVPeaks, -1);
 
-    // plusU walls (left / -U side)
+    const total = cols * rows;
+    const reached = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    let qh = 0;
+    let qt = 0;
+
+    for (let i = 0; i < total; i++) {
+      if (occ[i] === 1 && seedMask[i] === 1) {
+        reached[i] = 1;
+        queue[qt++] = i;
+      }
+    }
+
+    if (qt === 0) return;
+
+    while (qh < qt) {
+      const cur = queue[qh++];
+      const r = Math.floor(cur / cols);
+      const c = cur - r * cols;
+      const nbs = [
+        c > 0 ? cur - 1 : -1,
+        c + 1 < cols ? cur + 1 : -1,
+        r > 0 ? cur - cols : -1,
+        r + 1 < rows ? cur + cols : -1
+      ];
+      for (const nb of nbs) {
+        if (nb === -1 || occ[nb] === 0 || reached[nb] === 1) continue;
+        if (wallBarrier[nb] === 1) continue;
+        reached[nb] = 1;
+        queue[qt++] = nb;
+      }
+    }
+
+    for (let i = 0; i < total; i++) {
+      if (reached[i] === 0) occ[i] = 0;
+    }
+  }
+
+  private static solveWallLineArrangement(
+    occ: Uint8Array,
+    travCount: Uint16Array,
+    cols: number,
+    rows: number,
+    uMin: number,
+    vMin: number,
+    cellM: number,
+    distinctViewpoints: number,
+    plusUPeaks: WallPeak[],
+    minusUPeaks: WallPeak[],
+    plusVPeaks: WallPeak[],
+    minusVPeaks: WallPeak[]
+  ): [number, number][] {
+    // 1. Find flooded occ bounding box
+    let minC = cols;
+    let maxC = -1;
+    let minR = rows;
+    let maxR = -1;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (occ[r * cols + c] === 1) {
+          if (c < minC) minC = c;
+          if (c > maxC) maxC = c;
+          if (r < minR) minR = r;
+          if (r > maxR) maxR = r;
+        }
+      }
+    }
+    if (maxC < minC || maxR < minR) return [];
+
+    const occUMin = uMin + minC * cellM;
+    const occUMax = uMin + (maxC + 1) * cellM;
+    const occVMin = vMin + minR * cellM;
+    const occVMax = vMin + (maxR + 1) * cellM;
+
+    const isReliable = (pk: WallPeak) =>
+      pk.inlierPasses >= 2 || (distinctViewpoints <= 1 && pk.spanM >= 0.40) || pk.weight >= 1.8;
+
+    const rawULines: AxisLine[] = [];
     for (const pk of plusUPeaks) {
-      if (pk.upperWallHits === 0 && pk.spanM < 0.8) continue;
-      const cuPeak = Math.max(1, Math.min(cols - 2, Math.floor((pk.coord - uMin) / cellM)));
-      const cvStart = Math.max(1, Math.floor((pk.perpMin - vMin) / cellM));
-      const cvEnd = Math.min(rows - 2, Math.ceil((pk.perpMax - vMin) / cellM));
-
-      for (let cv = cvStart; cv <= cvEnd; cv++) {
-        let foundCu = -1;
-        for (let cu = cuPeak; cu <= Math.min(cols - 2, cuPeak + MAX_GAP_CELLS); cu++) {
-          if (occ[cv * cols + cu] === 1) {
-            foundCu = cu;
-            break;
-          }
-        }
-        if (foundCu > cuPeak) {
-          const foundU = uMin + (foundCu + 0.5) * cellM;
-          const blocked = minusUPeaks.some(
-            (op) => op.spanM >= 0.6 && op.coord > pk.coord + 0.12 && op.coord < foundU - 0.12
-          );
-          if (!blocked) {
-            for (let cu = cuPeak; cu < foundCu; cu++) {
-              occ[cv * cols + cu] = 1;
-            }
-          }
-        }
-      }
+      if (!isReliable(pk)) continue;
+      rawULines.push({
+        coord: pk.coord,
+        fromPeak: true,
+        weight: pk.weight,
+        inlierPasses: pk.inlierPasses,
+        upperHits: pk.upperWallHits,
+        baseboardHits: pk.baseboardHits,
+        perpMin: pk.perpMin,
+        perpMax: pk.perpMax,
+        side: '+'
+      });
     }
-
-    // minusU walls (right / +U side)
     for (const pk of minusUPeaks) {
-      if (pk.upperWallHits === 0 && pk.spanM < 0.8) continue;
-      const cuPeak = Math.max(1, Math.min(cols - 2, Math.floor((pk.coord - uMin) / cellM)));
-      const cvStart = Math.max(1, Math.floor((pk.perpMin - vMin) / cellM));
-      const cvEnd = Math.min(rows - 2, Math.ceil((pk.perpMax - vMin) / cellM));
-
-      for (let cv = cvStart; cv <= cvEnd; cv++) {
-        let foundCu = -1;
-        for (let cu = cuPeak; cu >= Math.max(1, cuPeak - MAX_GAP_CELLS); cu--) {
-          if (occ[cv * cols + cu] === 1) {
-            foundCu = cu;
-            break;
-          }
-        }
-        if (foundCu !== -1 && foundCu < cuPeak) {
-          const foundU = uMin + (foundCu + 0.5) * cellM;
-          const blocked = plusUPeaks.some(
-            (op) => op.spanM >= 0.6 && op.coord < pk.coord - 0.12 && op.coord > foundU + 0.12
-          );
-          if (!blocked) {
-            for (let cu = foundCu + 1; cu <= cuPeak; cu++) {
-              occ[cv * cols + cu] = 1;
-            }
-          }
-        }
-      }
+      if (!isReliable(pk)) continue;
+      rawULines.push({
+        coord: pk.coord,
+        fromPeak: true,
+        weight: pk.weight,
+        inlierPasses: pk.inlierPasses,
+        upperHits: pk.upperWallHits,
+        baseboardHits: pk.baseboardHits,
+        perpMin: pk.perpMin,
+        perpMax: pk.perpMax,
+        side: '-'
+      });
     }
 
-    // plusV walls (bottom / -V side)
+    const rawVLines: AxisLine[] = [];
     for (const pk of plusVPeaks) {
-      if (pk.upperWallHits === 0 && pk.spanM < 0.8) continue;
-      const cvPeak = Math.max(1, Math.min(rows - 2, Math.floor((pk.coord - vMin) / cellM)));
-      const cuStart = Math.max(1, Math.floor((pk.perpMin - uMin) / cellM));
-      const cuEnd = Math.min(cols - 2, Math.ceil((pk.perpMax - uMin) / cellM));
-
-      for (let cu = cuStart; cu <= cuEnd; cu++) {
-        let foundCv = -1;
-        for (let cv = cvPeak; cv <= Math.min(rows - 2, cvPeak + MAX_GAP_CELLS); cv++) {
-          if (occ[cv * cols + cu] === 1) {
-            foundCv = cv;
-            break;
-          }
-        }
-        if (foundCv > cvPeak) {
-          const foundV = vMin + (foundCv + 0.5) * cellM;
-          const blocked = minusVPeaks.some(
-            (op) => op.spanM >= 0.6 && op.coord > pk.coord + 0.12 && op.coord < foundV - 0.12
-          );
-          if (!blocked) {
-            for (let cv = cvPeak; cv < foundCv; cv++) {
-              occ[cv * cols + cu] = 1;
-            }
-          }
-        }
-      }
+      if (!isReliable(pk)) continue;
+      rawVLines.push({
+        coord: pk.coord,
+        fromPeak: true,
+        weight: pk.weight,
+        inlierPasses: pk.inlierPasses,
+        upperHits: pk.upperWallHits,
+        baseboardHits: pk.baseboardHits,
+        perpMin: pk.perpMin,
+        perpMax: pk.perpMax,
+        side: '+'
+      });
     }
-
-    // minusV walls (top / +V side)
     for (const pk of minusVPeaks) {
-      if (pk.upperWallHits === 0 && pk.spanM < 0.8) continue;
-      const cvPeak = Math.max(1, Math.min(rows - 2, Math.floor((pk.coord - vMin) / cellM)));
-      const cuStart = Math.max(1, Math.floor((pk.perpMin - uMin) / cellM));
-      const cuEnd = Math.min(cols - 2, Math.ceil((pk.perpMax - uMin) / cellM));
+      if (!isReliable(pk)) continue;
+      rawVLines.push({
+        coord: pk.coord,
+        fromPeak: true,
+        weight: pk.weight,
+        inlierPasses: pk.inlierPasses,
+        upperHits: pk.upperWallHits,
+        baseboardHits: pk.baseboardHits,
+        perpMin: pk.perpMin,
+        perpMax: pk.perpMax,
+        side: '-'
+      });
+    }
 
-      for (let cu = cuStart; cu <= cuEnd; cu++) {
-        let foundCv = -1;
-        for (let cv = cvPeak; cv >= Math.max(1, cvPeak - MAX_GAP_CELLS); cv--) {
-          if (occ[cv * cols + cu] === 1) {
-            foundCv = cv;
-            break;
+    // Add outer bounding lines only where no real wall peak bounds that side
+    if (!rawULines.some((l) => l.coord <= occUMin + 0.35)) {
+      rawULines.push({
+        coord: occUMin,
+        fromPeak: false,
+        weight: 0.1,
+        inlierPasses: 0,
+        upperHits: 0,
+        baseboardHits: 0,
+        perpMin: occVMin,
+        perpMax: occVMax,
+        side: 'bound'
+      });
+    }
+    if (!rawULines.some((l) => l.coord >= occUMax - 0.35)) {
+      rawULines.push({
+        coord: occUMax,
+        fromPeak: false,
+        weight: 0.1,
+        inlierPasses: 0,
+        upperHits: 0,
+        baseboardHits: 0,
+        perpMin: occVMin,
+        perpMax: occVMax,
+        side: 'bound'
+      });
+    }
+    if (!rawVLines.some((l) => l.coord <= occVMin + 0.35)) {
+      rawVLines.push({
+        coord: occVMin,
+        fromPeak: false,
+        weight: 0.1,
+        inlierPasses: 0,
+        upperHits: 0,
+        baseboardHits: 0,
+        perpMin: occUMin,
+        perpMax: occUMax,
+        side: 'bound'
+      });
+    }
+    if (!rawVLines.some((l) => l.coord >= occVMax - 0.35)) {
+      rawVLines.push({
+        coord: occVMax,
+        fromPeak: false,
+        weight: 0.1,
+        inlierPasses: 0,
+        upperHits: 0,
+        baseboardHits: 0,
+        perpMin: occUMin,
+        perpMax: occUMax,
+        side: 'bound'
+      });
+    }
+
+    const coalesceLines = (lines: AxisLine[]): AxisLine[] => {
+      const sorted = lines.slice().sort((a, b) => a.coord - b.coord);
+      const merged: AxisLine[] = [];
+      for (const ln of sorted) {
+        const last = merged[merged.length - 1];
+        if (last && Math.abs(ln.coord - last.coord) < 0.14) {
+          // Keep stronger peak
+          const lnScore = (ln.fromPeak ? 10 : 0) + ln.inlierPasses * 3 + ln.weight;
+          const lastScore = (last.fromPeak ? 10 : 0) + last.inlierPasses * 3 + last.weight;
+          if (lnScore > lastScore) {
+            merged[merged.length - 1] = ln;
+          }
+        } else {
+          merged.push(ln);
+        }
+      }
+      if (merged.length > 20) {
+        const first = merged[0];
+        const last = merged[merged.length - 1];
+        const inner = merged
+          .slice(1, -1)
+          .sort((a, b) => (b.inlierPasses * 3 + b.weight) - (a.inlierPasses * 3 + a.weight))
+          .slice(0, 18);
+        return [first, ...inner, last].sort((a, b) => a.coord - b.coord);
+      }
+      return merged;
+    };
+
+    const uLines = coalesceLines(rawULines);
+    const vLines = coalesceLines(rawVLines);
+    const K = uLines.length - 1;
+    const M = vLines.length - 1;
+    if (K < 1 || M < 1) return [];
+
+    // 2. Classify each arrangement cell R_{i,j} = [u_i, u_{i+1}] x [v_j, v_{j+1}] as INSIDE/OUTSIDE
+    const cellIn = new Uint8Array(K * M);
+    const cellTrav = new Uint8Array(K * M);
+
+    for (let j = 0; j < M; j++) {
+      const v0 = vLines[j].coord;
+      const v1 = vLines[j + 1].coord;
+      const dv = v1 - v0;
+      if (dv < 0.04) continue;
+      const r0 = Math.max(0, Math.floor((v0 - vMin) / cellM + 0.25));
+      const r1 = Math.min(rows - 1, Math.floor((v1 - vMin) / cellM - 0.25));
+      if (r1 < r0) continue;
+
+      for (let i = 0; i < K; i++) {
+        const u0 = uLines[i].coord;
+        const u1 = uLines[i + 1].coord;
+        const du = u1 - u0;
+        if (du < 0.04) continue;
+        const c0 = Math.max(0, Math.floor((u0 - uMin) / cellM + 0.25));
+        const c1 = Math.min(cols - 1, Math.floor((u1 - uMin) / cellM - 0.25));
+        if (c1 < c0) continue;
+
+        let totalCells = 0;
+        let occSum = 0;
+        let hasTrav = false;
+        for (let r = r0; r <= r1; r++) {
+          for (let c = c0; c <= c1; c++) {
+            totalCells++;
+            const idx = r * cols + c;
+            if (occ[idx] === 1) occSum++;
+            if (travCount[idx] > 0) hasTrav = true;
           }
         }
-        if (foundCv !== -1 && foundCv < cvPeak) {
-          const foundV = vMin + (foundCv + 0.5) * cellM;
-          const blocked = plusVPeaks.some(
-            (op) => op.spanM >= 0.6 && op.coord < pk.coord - 0.12 && op.coord > foundV + 0.12
-          );
-          if (!blocked) {
-            for (let cv = foundCv + 1; cv <= cvPeak; cv++) {
-              occ[cv * cols + cu] = 1;
+        const frac = totalCells > 0 ? occSum / totalCells : 0;
+        if (hasTrav || frac >= 0.30 || (Math.min(du, dv) < 0.45 && frac >= 0.22)) {
+          cellIn[j * K + i] = 1;
+        }
+        if (hasTrav) {
+          cellTrav[j * K + i] = 1;
+        }
+      }
+    }
+
+    // Keep main connected component of arrangement cells
+    this.keepMainComponent(cellIn, cellTrav, K, M);
+
+    // Fill interior enclosed holes (< 4.5 m^2) inside arrangement
+    const visitedExt = new Uint8Array(K * M);
+    const q = new Int32Array(K * M);
+    let qh = 0;
+    let qt = 0;
+    const pushExt = (idx: number) => {
+      if (cellIn[idx] === 0 && visitedExt[idx] === 0) {
+        visitedExt[idx] = 1;
+        q[qt++] = idx;
+      }
+    };
+    for (let i = 0; i < K; i++) {
+      pushExt(i);
+      pushExt((M - 1) * K + i);
+    }
+    for (let j = 0; j < M; j++) {
+      pushExt(j * K);
+      pushExt(j * K + K - 1);
+    }
+    while (qh < qt) {
+      const cur = q[qh++];
+      const j = Math.floor(cur / K);
+      const i = cur - j * K;
+      if (i > 0) pushExt(cur - 1);
+      if (i + 1 < K) pushExt(cur + 1);
+      if (j > 0) pushExt(cur - K);
+      if (j + 1 < M) pushExt(cur + K);
+    }
+    for (let idx = 0; idx < K * M; idx++) {
+      if (cellIn[idx] === 0 && visitedExt[idx] === 0) {
+        const j = Math.floor(idx / K);
+        const i = idx - j * K;
+        const area = (uLines[i + 1].coord - uLines[i].coord) * (vLines[j + 1].coord - vLines[j].coord);
+        if (area < 4.5) cellIn[idx] = 1;
+      }
+    }
+
+    // 3. Appliance / Wardrobe Bridging & Empty-Corner Completion
+    for (let pass = 0; pass < 3; pass++) {
+      let changed = false;
+      for (let j = 0; j < M; j++) {
+        for (let i = 0; i < K; i++) {
+          const idx = j * K + i;
+          if (cellIn[idx] === 1) continue;
+          const du = uLines[i + 1].coord - uLines[i].coord;
+          const dv = vLines[j + 1].coord - vLines[j].coord;
+
+          const inL = i > 0 && cellIn[j * K + (i - 1)] === 1;
+          const inR = i + 1 < K && cellIn[j * K + (i + 1)] === 1;
+          const inD = j > 0 && cellIn[(j - 1) * K + i] === 1;
+          const inU = j + 1 < M && cellIn[(j + 1) * K + i] === 1;
+          const inCount = (inL ? 1 : 0) + (inR ? 1 : 0) + (inD ? 1 : 0) + (inU ? 1 : 0);
+
+          // Enclosed by 3+ sides -> fill indentation (e.g. alcove or appliance pocket)
+          if (inCount >= 3) {
+            if (Math.min(du, dv) <= 1.25) {
+              cellIn[idx] = 1;
+              changed = true;
+              continue;
+            }
+          }
+
+          // Along-wall appliance/wardrobe pocket: flanked on opposite sides along U or V with shallow depth
+          if (inL && inR && (inD !== inU) && du <= 1.25 && dv <= 0.85) {
+            cellIn[idx] = 1;
+            changed = true;
+            continue;
+          }
+          if (inD && inU && (inL !== inR) && dv <= 1.25 && du <= 0.85) {
+            cellIn[idx] = 1;
+            changed = true;
+            continue;
+          }
+
+          // Corner notch: flanked on 2 orthogonal sides (one U, one V)
+          if ((inL !== inR) && (inD !== inU)) {
+            const uFace = inL ? uLines[i] : uLines[i + 1];
+            const vFace = inD ? vLines[j] : vLines[j + 1];
+            const uStrong =
+              uFace.fromPeak &&
+              uFace.inlierPasses >= 2 &&
+              (uFace.upperHits >= 3 || uFace.baseboardHits >= 3);
+            const vStrong =
+              vFace.fromPeak &&
+              vFace.inlierPasses >= 2 &&
+              (vFace.upperHits >= 3 || vFace.baseboardHits >= 3);
+            const isRealStructuralWing = du >= 0.45 && dv >= 0.45 && uStrong && vStrong;
+            if (!isRealStructuralWing) {
+              cellIn[idx] = 1;
+              changed = true;
             }
           }
         }
       }
+      if (!changed) break;
     }
+
+    // 4. Trace outer boundary using exact arrangement coordinates (u_i, v_j)
+    const stride = K + 1;
+    const outgoing = new Map<number, DirectedGridEdge[]>();
+    const addEdge = (x0: number, y0: number, x1: number, y1: number, dir: number) => {
+      const k0 = y0 * stride + x0;
+      const k1 = y1 * stride + x1;
+      const arr = outgoing.get(k0);
+      if (arr) arr.push({ to: k1, dir });
+      else outgoing.set(k0, [{ to: k1, dir }]);
+    };
+
+    for (let j = 0; j < M; j++) {
+      for (let i = 0; i < K; i++) {
+        if (cellIn[j * K + i] !== 1) continue;
+        if (j === 0 || cellIn[(j - 1) * K + i] === 0) addEdge(i, j, i + 1, j, 0);
+        if (i + 1 === K || cellIn[j * K + (i + 1)] === 0) addEdge(i + 1, j, i + 1, j + 1, 1);
+        if (j + 1 === M || cellIn[(j + 1) * K + i] === 0) addEdge(i + 1, j + 1, i, j + 1, 2);
+        if (i === 0 || cellIn[j * K + (i - 1)] === 0) addEdge(i, j + 1, i, j, 3);
+      }
+    }
+
+    if (outgoing.size === 0) return [];
+
+    let startKey = Infinity;
+    for (const k of outgoing.keys()) {
+      if (k < startKey) startKey = k;
+    }
+
+    const pts: [number, number][] = [];
+    let cur = startKey;
+    let prevDir = 0;
+    const maxSteps = outgoing.size * 2 + 8;
+
+    for (let step = 0; step < maxSteps; step++) {
+      const gx = cur % stride;
+      const gy = Math.floor(cur / stride);
+      pts.push([uLines[gx].coord, vLines[gy].coord]);
+
+      const nexts = outgoing.get(cur);
+      if (!nexts || nexts.length === 0) break;
+
+      let chosenIdx = 0;
+      if (nexts.length > 1) {
+        const rank = (dir: number) => {
+          const turn = (dir - prevDir + 4) % 4;
+          if (turn === 3) return 0;
+          if (turn === 0) return 1;
+          if (turn === 1) return 2;
+          return 3;
+        };
+        let bestRank = 99;
+        for (let i = 0; i < nexts.length; i++) {
+          const rk = rank(nexts[i].dir);
+          if (rk < bestRank) {
+            bestRank = rk;
+            chosenIdx = i;
+          }
+        }
+      }
+      const chosen = nexts.splice(chosenIdx, 1)[0];
+      prevDir = chosen.dir;
+      cur = chosen.to;
+      if (cur === startKey) break;
+    }
+
+    let simplified = simplifyOrthogonalLoop(pts, 0.30);
+    if (simplified.length < 4) return [];
+    if (signedArea2D(simplified) < 0) simplified.reverse();
+
+    simplified = this.snapEdgesToWallPeaks(
+      simplified,
+      plusUPeaks,
+      minusUPeaks,
+      plusVPeaks,
+      minusVPeaks
+    );
+    return simplifyOrthogonalLoop(simplified, 0.30);
   }
 
   private static closeUntraversedDoorwayNecks(
@@ -1109,7 +1760,7 @@ export class ShellEstimator {
     plusVPeaks: WallPeak[],
     minusVPeaks: WallPeak[]
   ): void {
-    const MAX_DOOR_CELLS = Math.max(3, Math.round(1.40 / cellM)); // 1.4 m
+    const MAX_DOOR_CELLS = Math.max(3, Math.round(1.40 / cellM));
     const trimFamily = (peaks: WallPeak[], axis: 'u' | 'v', inwardSign: 1 | -1) => {
       const primMin = axis === 'u' ? uMin : vMin;
       const tanMin = axis === 'u' ? vMin : uMin;
@@ -1118,7 +1769,7 @@ export class ShellEstimator {
       const cellIdx = (p: number, t: number) => (axis === 'u' ? t * cols + p : p * cols + t);
 
       for (const pk of peaks) {
-        if (pk.spanM < 1.2 || pk.upperWallHits < 4) continue;
+        if (pk.spanM < 0.9 || (pk.inlierPasses < 2 && pk.upperWallHits < 3)) continue;
         const pPeak = Math.max(1, Math.min(primLimit - 2, Math.floor((pk.coord - primMin) / cellM)));
         const tStart = Math.max(1, Math.floor((pk.perpMin - tanMin) / cellM));
         const tEnd = Math.min(tanLimit - 2, Math.ceil((pk.perpMax - tanMin) / cellM));
@@ -1138,7 +1789,7 @@ export class ShellEstimator {
               break;
             }
           }
-          for (let k = 1; k <= 20; k++) {
+          for (let k = 1; k <= 24; k++) {
             const pOut = pPeak + outDir * k;
             if (pOut < 0 || pOut >= primLimit) break;
             if (occ[cellIdx(pOut, t)] === 1) {
@@ -1163,11 +1814,10 @@ export class ShellEstimator {
 
           if (!leftBound || !rightBound || widthCells > MAX_DOOR_CELLS) continue;
 
-          // Keep L-shape or connected room if camera ever walked out past this line
           let anyTraversed = false;
           for (let j = rStart; j <= rEnd && !anyTraversed; j++) {
             const t = tStart + j;
-            for (let k = 1; k <= 24; k++) {
+            for (let k = 1; k <= 28; k++) {
               const pOut = pPeak + outDir * k;
               if (pOut < 0 || pOut >= primLimit) break;
               if (travCount[cellIdx(pOut, t)] > 0) {
@@ -1180,7 +1830,7 @@ export class ShellEstimator {
 
           for (let j = rStart; j <= rEnd; j++) {
             const t = tStart + j;
-            for (let k = 1; k <= 24; k++) {
+            for (let k = 1; k <= 28; k++) {
               const pOut = pPeak + outDir * k;
               if (pOut < 0 || pOut >= primLimit) break;
               occ[cellIdx(pOut, t)] = 0;
@@ -1269,7 +1919,7 @@ export class ShellEstimator {
 
   private static keepMainComponent(
     occ: Uint8Array,
-    travCount: Uint16Array,
+    travCount: ArrayLike<number>,
     cols: number,
     rows: number
   ): void {
@@ -1361,7 +2011,6 @@ export class ShellEstimator {
 
     if (outgoing.size === 0) return [];
 
-    // Pick lowest vertex key (top-leftmost) to guarantee outer boundary
     let startKey = Infinity;
     for (const k of outgoing.keys()) {
       if (k < startKey) startKey = k;
@@ -1382,7 +2031,6 @@ export class ShellEstimator {
 
       let chosenIdx = 0;
       if (nexts.length > 1) {
-        // Exterior-hugging left-turn priority: left (3) > straight (0) > right (1) > reverse (2)
         const rank = (dir: number) => {
           const turn = (dir - prevDir + 4) % 4;
           if (turn === 3) return 0;
@@ -1432,7 +2080,7 @@ export class ShellEstimator {
         if (diff > 0.30) continue;
         const overlap = Math.min(pk.perpMax, segPerpMax) - Math.max(pk.perpMin, segPerpMin);
         if (overlap < -0.35) continue;
-        const score = diff - Math.min(0.15, pk.weight * 0.001);
+        const score = diff - Math.min(0.18, pk.inlierPasses * 0.03 + pk.weight * 0.002);
         if (score < bestScore) {
           bestScore = score;
           bestCoord = pk.coord;
@@ -1450,12 +2098,10 @@ export class ShellEstimator {
       const len = Math.hypot(du, dv);
       if (len < 0.05) continue;
 
-      // CCW inward normal is (-dv/len, du/len)
       const nu = -dv / len;
       const nv = du / len;
 
       if (Math.abs(nu) >= Math.abs(nv)) {
-        // Vertical edge (constant U)
         const uCur = (a[0] + b[0]) * 0.5;
         const pMin = Math.min(a[1], b[1]);
         const pMax = Math.max(a[1], b[1]);
@@ -1466,7 +2112,6 @@ export class ShellEstimator {
           b[0] = snappedU;
         }
       } else {
-        // Horizontal edge (constant V)
         const vCur = (a[1] + b[1]) * 0.5;
         const pMin = Math.min(a[0], b[0]);
         const pMax = Math.max(a[0], b[0]);
@@ -1493,6 +2138,7 @@ export class ShellEstimator {
   ): DetectedWallSegment[] {
     const walls: DetectedWallSegment[] = [];
     const n = orderedUV.length;
+    const TUKEY_C = 0.08;
 
     for (let i = 0; i < n; i++) {
       const j = (i + 1) % n;
@@ -1508,7 +2154,6 @@ export class ShellEstimator {
       const nU = -tV;
       const nV = tU;
 
-      // World inward normal
       const nx = nU * ux + nV * vx;
       const nz = nU * uz + nV * vz;
 
@@ -1527,11 +2172,16 @@ export class ShellEstimator {
         const along = relU * tU + relV * tV;
         if (along < -0.08 || along > len + 0.08) continue;
         const perpDist = relU * nU + relV * nV;
-        if (Math.abs(perpDist) > 0.12) continue;
+        const absPerp = Math.abs(perpDist);
+        if (absPerp >= TUKEY_C) continue;
+
+        const rNorm = absPerp / TUKEY_C;
+        const tukeyW = wv.weight * (1 - rNorm * rNorm) * (1 - rNorm * rNorm);
+        if (tukeyW <= 0) continue;
 
         matched++;
-        wSum += wv.weight;
-        errSqSum += wv.weight * perpDist * perpDist;
+        wSum += tukeyW;
+        errSqSum += tukeyW * perpDist * perpDist;
         vpMask = (vpMask | wv.viewpointMask) >>> 0;
 
         const bin = Math.min(binCount - 1, Math.max(0, Math.floor(along / 0.2)));
@@ -1545,13 +2195,16 @@ export class ShellEstimator {
 
       const coveragePct = round1((covered / binCount) * 100);
       const passCount = popcount32(vpMask);
+      const rawRmsCm = matched >= 3 && wSum > 0 ? Math.sqrt(errSqSum / wSum) * 100 : 9.9;
       const sigmaCm =
-        matched >= 3 && wSum > 0 ? round2(Math.sqrt(errSqSum / wSum) * 100) : 9.9;
+        matched >= 3 && wSum > 0
+          ? round2(rawRmsCm / Math.sqrt(Math.max(1, passCount / 2)))
+          : 9.9;
 
       let confidence: WallConfidenceLevel = 'low';
-      if (coveragePct >= 50 && passCount >= 3 && sigmaCm <= 2.0) {
+      if (coveragePct >= 45 && passCount >= 3 && sigmaCm <= 2.0) {
         confidence = 'good';
-      } else if (coveragePct >= 30 && passCount >= 2 && sigmaCm <= 3.5) {
+      } else if (coveragePct >= 28 && passCount >= 2 && sigmaCm <= 3.5) {
         confidence = 'medium';
       }
 
@@ -1570,8 +2223,4 @@ export class ShellEstimator {
 
     return walls;
   }
-}
-
-function round1(v: number): number {
-  return Math.round(v * 10) / 10;
 }

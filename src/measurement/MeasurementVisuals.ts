@@ -1,4 +1,13 @@
 import * as THREE from 'three';
+import {
+  ENABLE_AUTO_FURNITURE,
+  ENABLE_AUTO_OPENINGS,
+  ENABLE_CEILING_AND_VOLUME,
+  ENABLE_MANUAL_FURNITURE,
+  ENABLE_MANUAL_OPENINGS,
+  ENABLE_SURFACE_TEXTURES,
+  PURE_2D_FLOORPLAN_MODE
+} from '../config/features';
 import type { FurnitureBox, SurfaceTextureEntry, WallOpening } from '../scan/ScanTypes';
 import {
   UnitSystem,
@@ -221,7 +230,11 @@ export class MeasurementVisuals extends THREE.Group {
     this.clearDynamicObjects();
 
     const floorY = floorPoints.length > 0 ? calculateAverageFloorHeight(floorPoints) : 0;
-    const pillarH = ceilingPoint ? Math.max(0.5, Math.abs(ceilingPoint.y - floorY)) : 2.4;
+    const pillarH = PURE_2D_FLOORPLAN_MODE
+      ? 0.35
+      : ceilingPoint
+      ? Math.max(0.5, Math.abs(ceilingPoint.y - floorY))
+      : 2.4;
     const windingSign = floorPoints.length >= 3 && this.signedAreaXZ(floorPoints) < 0 ? -1 : 1;
 
     // 1. Draw corner anchor markers + vertical holographic beacons
@@ -235,7 +248,7 @@ export class MeasurementVisuals extends THREE.Group {
       mesh.renderOrder = 999;
       this.markersGroup.add(mesh);
 
-      // Vertical holographic light pillar scaled to ceiling height
+      // Vertical holographic light pillar
       const pillar = new THREE.Mesh(
         this.pillarGeo,
         isFirst ? this.firstPillarMaterial : this.pillarMaterial
@@ -250,10 +263,12 @@ export class MeasurementVisuals extends THREE.Group {
       sprite.position.copy(point).add(new THREE.Vector3(0, 0.08, 0));
       this.labelsGroup.add(sprite);
 
-      // Eye-level corner number badge (1.4m high, visible when standing)
-      const highSprite = this.createNumberSprite(index + 1);
-      highSprite.position.copy(point).add(new THREE.Vector3(0, 1.4, 0));
-      this.labelsGroup.add(highSprite);
+      if (!PURE_2D_FLOORPLAN_MODE) {
+        // Eye-level corner number badge (1.4m high, visible when standing)
+        const highSprite = this.createNumberSprite(index + 1);
+        highSprite.position.copy(point).add(new THREE.Vector3(0, 1.4, 0));
+        this.labelsGroup.add(highSprite);
+      }
     });
 
     // 2. Draw lines between floor points
@@ -308,8 +323,8 @@ export class MeasurementVisuals extends THREE.Group {
       this.buildFloorPolygon(floorPoints);
     }
 
-    // 4. Draw Ceiling point & height drop line
-    if (ceilingPoint && floorPoints.length >= 1) {
+    // 4. Draw Ceiling point & height drop line (only when enabled)
+    if (ENABLE_CEILING_AND_VOLUME && ceilingPoint && floorPoints.length >= 1) {
       const ceilingMesh = new THREE.Mesh(this.sphereGeo, this.ceilingSphereMaterial);
       ceilingMesh.position.copy(ceilingPoint);
       ceilingMesh.renderOrder = 999;
@@ -335,32 +350,34 @@ export class MeasurementVisuals extends THREE.Group {
       }
     }
 
-    // 6. Layer 2: Furniture Wireframe Silhouettes (rotation.y = -yawRad)
-    for (const box of furniture) {
-      const baseFloorY = floorPoints.length > 0 ? floorY : box.floorY;
-      const boxGeo = new THREE.BoxGeometry(box.widthMeters, box.heightMeters, box.depthMeters);
-      const mesh = new THREE.Mesh(boxGeo, this.furnitureFillMat);
-      mesh.position.set(box.centerXZ[0], baseFloorY + box.heightMeters * 0.5, box.centerXZ[1]);
-      mesh.rotation.y = -box.yawRad;
-      mesh.renderOrder = 995;
-      this.furnitureGroup.add(mesh);
+    // 6. Layer 2: Furniture Wireframe Silhouettes (only when enabled)
+    if (ENABLE_AUTO_FURNITURE || ENABLE_MANUAL_FURNITURE) {
+      for (const box of furniture) {
+        const baseFloorY = floorPoints.length > 0 ? floorY : box.floorY;
+        const boxGeo = new THREE.BoxGeometry(box.widthMeters, box.heightMeters, box.depthMeters);
+        const mesh = new THREE.Mesh(boxGeo, this.furnitureFillMat);
+        mesh.position.set(box.centerXZ[0], baseFloorY + box.heightMeters * 0.5, box.centerXZ[1]);
+        mesh.rotation.y = -box.yawRad;
+        mesh.renderOrder = 995;
+        this.furnitureGroup.add(mesh);
 
-      const wireGeo = new THREE.EdgesGeometry(boxGeo);
-      const wire = new THREE.LineSegments(wireGeo, this.furnitureLineMat);
-      wire.position.copy(mesh.position);
-      wire.rotation.y = -box.yawRad;
-      wire.renderOrder = 996;
-      this.furnitureGroup.add(wire);
+        const wireGeo = new THREE.EdgesGeometry(boxGeo);
+        const wire = new THREE.LineSegments(wireGeo, this.furnitureLineMat);
+        wire.position.copy(mesh.position);
+        wire.rotation.y = -box.yawRad;
+        wire.renderOrder = 996;
+        this.furnitureGroup.add(wire);
 
-      const dims = `${formatDistance(box.widthMeters, unitSystem)}×${formatDistance(box.depthMeters, unitSystem)}×${formatDistance(box.heightMeters, unitSystem)}`;
-      const fSprite = this.createTextSprite(`${box.label} ${dims}`, '#34d399');
-      fSprite.scale.set(0.32, 0.08, 1);
-      fSprite.position.set(box.centerXZ[0], baseFloorY + box.heightMeters + 0.12, box.centerXZ[1]);
-      this.furnitureGroup.add(fSprite);
+        const dims = `${formatDistance(box.widthMeters, unitSystem)}×${formatDistance(box.depthMeters, unitSystem)}×${formatDistance(box.heightMeters, unitSystem)}`;
+        const fSprite = this.createTextSprite(`${box.label} ${dims}`, '#34d399');
+        fSprite.scale.set(0.32, 0.08, 1);
+        fSprite.position.set(box.centerXZ[0], baseFloorY + box.heightMeters + 0.12, box.centerXZ[1]);
+        this.furnitureGroup.add(fSprite);
+      }
     }
 
-    // 7. Layer 3: Positioned Doors & Windows anchored to wall segments
-    if (isFloorClosed && floorPoints.length >= 3) {
+    // 7. Layer 3: Positioned Doors & Windows anchored to wall segments (only when enabled)
+    if ((ENABLE_AUTO_OPENINGS || ENABLE_MANUAL_OPENINGS) && isFloorClosed && floorPoints.length >= 3) {
       const n = floorPoints.length;
       for (const op of openings) {
         if (op.wallIndex === undefined || op.offsetAlongWallMeters === undefined) continue;
@@ -434,8 +451,8 @@ export class MeasurementVisuals extends THREE.Group {
       }
     }
 
-    // 8. Live Textured Surface Previews (when photos are attached to surfaces)
-    if (surfaceTextures.length > 0) {
+    // 8. Live Textured Surface Previews (only when enabled)
+    if (ENABLE_SURFACE_TEXTURES && surfaceTextures.length > 0) {
       this.buildTexturePreviews(
         floorPoints,
         ceilingPoint,

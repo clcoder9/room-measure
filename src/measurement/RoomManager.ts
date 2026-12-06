@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { ENABLE_CEILING_AND_VOLUME, PURE_2D_FLOORPLAN_MODE } from '../config/features';
 import type { FurnitureBox, SurfaceTextureEntry, WallOpening } from '../scan/ScanTypes';
 import {
   UnitSystem,
@@ -134,6 +135,8 @@ export class RoomManager {
   private floorPoints: THREE.Vector3[] = [];
   private ceilingPoint: THREE.Vector3 | null = null;
   private isFloorClosed: boolean = false;
+  private fineTuneUndoStack: THREE.Vector3[][] = [];
+  private autoScanBaselinePoints: THREE.Vector3[] | null = null;
   private openings: WallOpening[] = [];
   private furniture: FurnitureBox[] = [];
   private surfaceTextures = new Map<string, SurfaceTextureEntry>();
@@ -825,7 +828,10 @@ export class RoomManager {
   public closeFloor(): boolean {
     if (this.floorPoints.length < 3) return false;
     this.isFloorClosed = true;
-    this.state = 'MEASURING_CEILING';
+    this.state = ENABLE_CEILING_AND_VOLUME ? 'MEASURING_CEILING' : 'COMPLETED';
+    if (!ENABLE_CEILING_AND_VOLUME) {
+      this.ceilingPoint = null;
+    }
     this.furnitureFootprintDirty = true;
     this.lastLiveDistance = 0;
     this.liveSnapState = {
@@ -840,6 +846,172 @@ export class RoomManager {
     return true;
   }
 
+  public beginFineTuneGesture(): void {
+    if (this.floorPoints.length < 3) return;
+    this.fineTuneUndoStack.push(this.floorPoints.map((p) => p.clone()));
+    if (this.fineTuneUndoStack.length > 30) {
+      this.fineTuneUndoStack.shift();
+    }
+    this.notifyState();
+  }
+
+  public canUndoFineTune(): boolean {
+    return this.fineTuneUndoStack.length > 0;
+  }
+
+  public getFineTuneUndoCount(): number {
+    return this.fineTuneUndoStack.length;
+  }
+
+  public undoFineTune(): boolean {
+    const prev = this.fineTuneUndoStack.pop();
+    if (!prev || prev.length < 3) return false;
+    this.floorPoints = prev.map((p) => p.clone());
+    this.furnitureFootprintDirty = true;
+    this.syncVisuals();
+    this.notifyState();
+    return true;
+  }
+
+  public canResetToAutoScan(): boolean {
+    if (!this.autoScanBaselinePoints || this.autoScanBaselinePoints.length !== this.floorPoints.length) {
+      return false;
+    }
+    for (let i = 0; i < this.floorPoints.length; i++) {
+      if (
+        Math.abs(this.floorPoints[i].x - this.autoScanBaselinePoints[i].x) > 1e-4 ||
+        Math.abs(this.floorPoints[i].z - this.autoScanBaselinePoints[i].z) > 1e-4
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public resetToAutoScanBaseline(): boolean {
+    if (!this.autoScanBaselinePoints || this.autoScanBaselinePoints.length < 3) return false;
+    this.beginFineTuneGesture();
+    this.floorPoints = this.autoScanBaselinePoints.map((p) => p.clone());
+    this.furnitureFootprintDirty = true;
+    this.syncVisuals();
+    this.notifyState();
+    return true;
+  }
+
+  /**
+   * Slides wall segment `wallIndex` perpendicular to itself toward (targetWorldX, targetWorldZ),
+   * intersecting adjacent wall lines so 90-degree corners remain preserved.
+   */
+  public slideWallSegment(
+    wallIndex: number,
+    targetWorldX: number,
+    targetWorldZ: number,
+    finalize = false
+  ): void {
+    const n = this.floorPoints.length;
+    if (!this.isFloorClosed || n < 3 || wallIndex < 0 || wallIndex >= n) return;
+
+    const iA = wallIndex;
+    const iB = (wallIndex + 1) % n;
+    const iPrev = (wallIndex - 1 + n) % n;
+    const iNext = (wallIndex + 2) % n;
+
+    const A = this.floorPoints[iA];
+    const B = this.floorPoints[iB];
+    const PPrev = this.floorPoints[iPrev];
+    const PNext = this.floorPoints[iNext];
+
+    const dx = B.x - A.x;
+    const dz = B.z - A.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.05) return;
+
+    const tx = dx / len;
+    const tz = dz / len;
+    const nx = -tz;
+    const nz = tx;
+
+    const delta = (targetWorldX - A.x) * nx + (targetWorldZ - A.z) * nz;
+    if (Math.abs(delta) < 1e-5) return;
+
+    const axShift = A.x + delta * nx;
+    const azShift = A.z + delta * nz;
+    const bxShift = B.x + delta * nx;
+    const bzShift = B.z + delta * nz;
+
+    const solveEndpoint = (
+      anchorX: number,
+      anchorZ: number,
+      otherX: number,
+      otherZ: number,
+      shiftedX: number,
+      shiftedZ: number
+    ): [number, number] | null => {
+      const adx = anchorX - otherX;
+      const adz = anchorZ - otherZ;
+      const aLen = Math.hypot(adx, adz);
+      if (aLen < 0.05) return [shiftedX, shiftedZ];
+
+      // Intersect ray (other + s * ad) with wall line (shifted + t * tVec)
+      const det = adx * (-tz) - adz * (-tx);
+      if (Math.abs(det) < 1e-4 * aLen) {
+        return [shiftedX, shiftedZ];
+      }
+      const rx = shiftedX - otherX;
+      const rz = shiftedZ - otherZ;
+      const s = (rx * (-tz) - rz * (-tx)) / det;
+      const candX = otherX + s * adx;
+      const candZ = otherZ + s * adz;
+      const newLen = Math.hypot(candX - otherX, candZ - otherZ);
+      if (s <= 0 || newLen < 0.15) return null;
+      return [candX, candZ];
+    };
+
+    const newA = solveEndpoint(A.x, A.z, PPrev.x, PPrev.z, axShift, azShift);
+    const newB = solveEndpoint(B.x, B.z, PNext.x, PNext.z, bxShift, bzShift);
+    if (!newA || !newB) return;
+    if (Math.hypot(newB[0] - newA[0], newB[1] - newA[1]) < 0.15) return;
+
+    this.floorPoints[iA].x = newA[0];
+    this.floorPoints[iA].z = newA[1];
+    this.floorPoints[iB].x = newB[0];
+    this.floorPoints[iB].z = newB[1];
+    this.furnitureFootprintDirty = true;
+
+    if (finalize) {
+      this.clampPositionedOpeningsForCorner(iA);
+      this.clampPositionedOpeningsForCorner(iB);
+    }
+
+    this.syncVisuals();
+    this.notifyState();
+  }
+
+  private clampPositionedOpeningsForCorner(index: number): void {
+    if (!this.isFloorClosed || this.floorPoints.length < 3) return;
+    const n = this.floorPoints.length;
+    for (const op of this.openings) {
+      if (op.wallIndex === undefined) continue;
+      if (op.wallIndex === index || (op.wallIndex + 1) % n === index) {
+        const p1 = this.floorPoints[op.wallIndex];
+        const p2 = this.floorPoints[(op.wallIndex + 1) % n];
+        const wallLen = calculateHorizontalDistance(p1, p2);
+        if (op.offsetAlongWallMeters !== undefined) {
+          op.offsetAlongWallMeters = Math.max(
+            0,
+            Math.min(Math.max(0, wallLen - op.widthMeters), op.offsetAlongWallMeters)
+          );
+        }
+        if (op.widthMeters > wallLen) {
+          op.widthMeters = Math.max(0.2, Math.round(wallLen * 100) / 100);
+          if (op.offsetAlongWallMeters !== undefined) {
+            op.offsetAlongWallMeters = 0;
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Fine-tunes an existing floor corner's horizontal position (used by interactive 2D plan editor).
    */
@@ -850,28 +1022,8 @@ export class RoomManager {
     this.furnitureFootprintDirty = true;
 
     // Only clamp positioned openings once drag finalizes so transient drags do not shrink widths
-    if (finalize && this.isFloorClosed && this.floorPoints.length >= 3) {
-      const n = this.floorPoints.length;
-      for (const op of this.openings) {
-        if (op.wallIndex === undefined) continue;
-        if (op.wallIndex === index || (op.wallIndex + 1) % n === index) {
-          const p1 = this.floorPoints[op.wallIndex];
-          const p2 = this.floorPoints[(op.wallIndex + 1) % n];
-          const wallLen = calculateHorizontalDistance(p1, p2);
-          if (op.offsetAlongWallMeters !== undefined) {
-            op.offsetAlongWallMeters = Math.max(
-              0,
-              Math.min(Math.max(0, wallLen - op.widthMeters), op.offsetAlongWallMeters)
-            );
-          }
-          if (op.widthMeters > wallLen) {
-            op.widthMeters = Math.max(0.2, Math.round(wallLen * 100) / 100);
-            if (op.offsetAlongWallMeters !== undefined) {
-              op.offsetAlongWallMeters = 0;
-            }
-          }
-        }
-      }
+    if (finalize) {
+      this.clampPositionedOpeningsForCorner(index);
     }
 
     this.syncVisuals();
@@ -892,6 +1044,8 @@ export class RoomManager {
 
     this.floorPoints = cornersXZ.map(([x, z]) => new THREE.Vector3(x, floorY, z));
     this.isFloorClosed = true;
+    this.fineTuneUndoStack = [];
+    this.autoScanBaselinePoints = this.floorPoints.map((p) => p.clone());
     this.furniture = furniture.map((f) => ({
       ...f,
       centerXZ: [f.centerXZ[0], f.centerXZ[1]]
@@ -913,7 +1067,10 @@ export class RoomManager {
       effectiveReticlePos: null
     };
 
-    if (ceilingY !== null && Math.abs(ceilingY - floorY) >= MIN_CEILING_HEIGHT_METERS) {
+    if (!ENABLE_CEILING_AND_VOLUME) {
+      this.ceilingPoint = null;
+      this.state = 'COMPLETED';
+    } else if (ceilingY !== null && Math.abs(ceilingY - floorY) >= MIN_CEILING_HEIGHT_METERS) {
       let cx = 0;
       let cz = 0;
       for (const p of this.floorPoints) {
@@ -936,7 +1093,7 @@ export class RoomManager {
   }
 
   /**
-   * Action: Undo last placed point
+   * Action: Undo last placed point or fine-tune edit
    */
   public undo(): void {
     if (this.openingMarkState.active) {
@@ -950,10 +1107,24 @@ export class RoomManager {
       return;
     }
 
+    if (this.fineTuneUndoStack.length > 0) {
+      this.undoFineTune();
+      return;
+    }
+
     this.lastLiveDistance = 0;
     if (this.state === 'COMPLETED') {
-      this.ceilingPoint = null;
-      this.state = 'MEASURING_CEILING';
+      if (!ENABLE_CEILING_AND_VOLUME) {
+        if (this.autoScanBaselinePoints !== null) {
+          this.onValidationErrorCallback?.('Already at original Auto Scan floor plan');
+          return;
+        }
+        this.isFloorClosed = false;
+        this.state = 'MEASURING_FLOOR';
+      } else {
+        this.ceilingPoint = null;
+        this.state = 'MEASURING_CEILING';
+      }
     } else if (this.state === 'MEASURING_CEILING') {
       this.isFloorClosed = false;
       this.state = 'MEASURING_FLOOR';
@@ -976,6 +1147,8 @@ export class RoomManager {
     this.floorPoints = [];
     this.ceilingPoint = null;
     this.isFloorClosed = false;
+    this.fineTuneUndoStack = [];
+    this.autoScanBaselinePoints = null;
     this.openings = [];
     this.furniture = [];
     this.surfaceTextures.clear();
@@ -1457,14 +1630,16 @@ export class RoomManager {
     }
 
     this.floorPoints = parsedFloor;
-    this.ceilingPoint = parsedCeiling;
+    this.ceilingPoint = ENABLE_CEILING_AND_VOLUME ? parsedCeiling : null;
     this.openings = parsedOpenings;
     this.furniture = parsedFurniture;
+    this.fineTuneUndoStack = [];
+    this.autoScanBaselinePoints = null;
     this.openingMarkState = { active: false, type: 'door', firstHit: null, liveHit: null };
     this.lastLiveDistance = 0;
     this.furnitureFootprintDirty = true;
 
-    if (this.ceilingPoint && this.floorPoints.length >= 3) {
+    if (this.floorPoints.length >= 3 && (this.ceilingPoint || !ENABLE_CEILING_AND_VOLUME)) {
       this.isFloorClosed = true;
       this.state = 'COMPLETED';
     } else if (this.floorPoints.length >= 3) {
@@ -1490,6 +1665,36 @@ export class RoomManager {
 
   public getFormattedSummaryText(): string {
     const data = this.getExportData();
+    if (PURE_2D_FLOORPLAN_MODE) {
+      const lines = [
+        '--- SpatialMeasure 2D Floor Plan Report ---',
+        `Room: ${this.roomName}`,
+        `Date: ${new Date().toLocaleString()}`,
+        `Unit System: ${this.unitSystem.toUpperCase()}`,
+        `Corners: ${data.floorCoordinates.length}`,
+        `Floor Perimeter: ${data.metrics.formatted.floorPerimeter}`,
+        `Floor Area: ${data.metrics.formatted.floorArea}`
+      ];
+      if (this.floorPoints.length >= 2) {
+        lines.push('Wall Dimensions:');
+        const count = this.isFloorClosed && this.floorPoints.length >= 3
+          ? this.floorPoints.length
+          : this.floorPoints.length - 1;
+        for (let i = 0; i < count; i++) {
+          const p1 = this.floorPoints[i];
+          const p2 = this.floorPoints[(i + 1) % this.floorPoints.length];
+          const len = calculateHorizontalDistance(p1, p2);
+          lines.push(`  Wall #${i + 1} (#${i + 1} -> #${((i + 1) % this.floorPoints.length) + 1}): ${formatDistance(len, this.unitSystem)}`);
+        }
+      }
+      lines.push('Points (XZ meters):');
+      data.floorCoordinates.forEach((c) => {
+        lines.push(`  #${c.index}: [${c.x}, ${c.z}]`);
+      });
+      lines.push('------------------------------------------');
+      return lines.join('\n');
+    }
+
     const lines = [
       '--- SpatialMeasure Room Report ---',
       `Date: ${new Date().toLocaleString()}`,
@@ -1689,11 +1894,7 @@ export class RoomManager {
       : ''
   }
 
-  <!-- Furniture Silhouettes -->
-  ${furnitureSvg}
-
-  <!-- Wall Openings -->
-  ${openingsSvg}
+  ${PURE_2D_FLOORPLAN_MODE ? '' : `<!-- Furniture Silhouettes -->\n  ${furnitureSvg}\n\n  <!-- Wall Openings -->\n  ${openingsSvg}`}
 
   <!-- Wall Labels & Corners -->
   ${wallLabels.join('\n  ')}
@@ -1701,9 +1902,32 @@ export class RoomManager {
 
   <!-- Specifications Panel -->
   <rect x="24" y="680" width="${width - 48}" height="252" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.35"/>
-  <text x="44" y="712" fill="#00f2fe" font-size="13" font-weight="700" letter-spacing="1">MEASUREMENT SPECIFICATIONS</text>
+  <text x="44" y="712" fill="#00f2fe" font-size="13" font-weight="700" letter-spacing="1">${PURE_2D_FLOORPLAN_MODE ? '2D FLOOR PLAN SPECIFICATIONS' : 'MEASUREMENT SPECIFICATIONS'}</text>
 
-  <text x="44" y="748" fill="#94a3b8" font-size="12">FLOOR AREA (SHELL)</text>
+  ${
+    PURE_2D_FLOORPLAN_MODE
+      ? `<text x="44" y="748" fill="#94a3b8" font-size="12">FLOOR AREA</text>
+  <text x="44" y="772" fill="#f8fafc" font-size="18" font-weight="700">${this.escapeXml(data.metrics.formatted.floorArea)}</text>
+
+  <text x="300" y="748" fill="#94a3b8" font-size="12">PERIMETER</text>
+  <text x="300" y="772" fill="#34d399" font-size="18" font-weight="700">${this.escapeXml(data.metrics.formatted.floorPerimeter)}</text>
+
+  <text x="560" y="748" fill="#94a3b8" font-size="12">CORNERS / WALLS</text>
+  <text x="560" y="772" fill="#f8fafc" font-size="18" font-weight="700">${pts.length}</text>
+
+  <text x="44" y="818" fill="#94a3b8" font-size="12">WALL DIMENSIONS</text>
+  ${pts
+    .slice(0, 8)
+    .map((p1, idx) => {
+      if (!this.isFloorClosed && idx === pts.length - 1) return '';
+      const p2 = pts[(idx + 1) % pts.length];
+      const len = calculateHorizontalDistance(p1, p2);
+      const col = idx % 2 === 0 ? 44 : 400;
+      const rowY = 844 + Math.floor(idx / 2) * 22;
+      return `<text x="${col}" y="${rowY}" fill="#e2e8f0" font-size="13" font-weight="600">Wall #${idx + 1} (#${idx + 1}→#${((idx + 1) % pts.length) + 1}): ${this.escapeXml(formatDistance(len, this.unitSystem))}</text>`;
+    })
+    .join('\n  ')}`
+      : `<text x="44" y="748" fill="#94a3b8" font-size="12">FLOOR AREA (SHELL)</text>
   <text x="44" y="772" fill="#f8fafc" font-size="17" font-weight="700">${this.escapeXml(data.metrics.formatted.floorArea)}</text>
 
   <text x="300" y="748" fill="#94a3b8" font-size="12">FREE FLOOR AREA (${data.furniture.length} items)</text>
@@ -1722,7 +1946,8 @@ export class RoomManager {
   <text x="560" y="846" fill="#34d399" font-size="16" font-weight="700">${this.escapeXml(data.metrics.formatted.netWallArea)}</text>
 
   <text x="44" y="896" fill="#94a3b8" font-size="12">PERIMETER</text>
-  <text x="44" y="920" fill="#f8fafc" font-size="15" font-weight="700">${this.escapeXml(data.metrics.formatted.floorPerimeter)}</text>
+  <text x="44" y="920" fill="#f8fafc" font-size="15" font-weight="700">${this.escapeXml(data.metrics.formatted.floorPerimeter)}</text>`
+  }
 </svg>`;
   }
 
@@ -1805,13 +2030,16 @@ export class RoomManager {
 
     this.roomName = found.name || 'Loaded Room';
     this.floorPoints = found.floorCoordinates.map((c) => new THREE.Vector3(c.x, c.y, c.z));
-    this.ceilingPoint = found.ceilingCoordinate
-      ? new THREE.Vector3(found.ceilingCoordinate.x, found.ceilingCoordinate.y, found.ceilingCoordinate.z)
-      : null;
+    this.ceilingPoint =
+      ENABLE_CEILING_AND_VOLUME && found.ceilingCoordinate
+        ? new THREE.Vector3(found.ceilingCoordinate.x, found.ceilingCoordinate.y, found.ceilingCoordinate.z)
+        : null;
     this.openings = Array.isArray(found.openings) ? found.openings.map((o) => ({ ...o })) : [];
     this.furniture = Array.isArray(found.furniture)
       ? found.furniture.map((f) => ({ ...f, centerXZ: [f.centerXZ[0], f.centerXZ[1]] }))
       : [];
+    this.fineTuneUndoStack = [];
+    this.autoScanBaselinePoints = null;
     this.surfaceTextures.clear();
     if (Array.isArray(found.surfaceTextures)) {
       for (const t of found.surfaceTextures) {
@@ -1828,7 +2056,7 @@ export class RoomManager {
       liveHit: null
     };
 
-    if (this.ceilingPoint && this.floorPoints.length >= 3) {
+    if (this.floorPoints.length >= 3 && (this.ceilingPoint || !ENABLE_CEILING_AND_VOLUME)) {
       this.isFloorClosed = true;
       this.state = 'COMPLETED';
     } else if (this.floorPoints.length >= 3) {

@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 import {
+  ENABLE_AUTO_FURNITURE,
+  ENABLE_AUTO_OPENINGS,
+  ENABLE_MANUAL_FURNITURE,
+  ENABLE_MANUAL_OPENINGS
+} from '../config/features';
+import {
   UnitSystem,
   calculateHorizontalDistance,
   calculateShoelaceArea,
@@ -17,33 +23,71 @@ interface MapTransform {
   h: number;
 }
 
+export interface MiniMapCallbacks {
+  onCornerDrag?: (index: number, newX: number, newZ: number, finalize?: boolean) => void;
+  onWallSlide?: (wallIndex: number, newX: number, newZ: number, finalize?: boolean) => void;
+  onFurnitureDrag?: (id: string, newX: number, newZ: number) => void;
+  onBeginFineTune?: () => void;
+  onUndoFineTune?: () => void;
+  onResetToAutoScan?: () => void;
+  getFineTuneState?: () => { undoCount: number; canResetAuto: boolean };
+}
+
+function pointToSegmentDist2D(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
 export class MiniMap {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private container: HTMLElement;
+  private headerEl: HTMLElement;
   private headerTitleEl: HTMLElement;
+  private undoBtn: HTMLButtonElement;
+  private resetScanBtn: HTMLButtonElement;
   private toggleBtn: HTMLButtonElement;
   private isExpanded = false;
   private isAutoScanMode = false;
 
   private lastFloorPoints: THREE.Vector3[] = [];
+  private lastIsClosed = false;
   private lastFurniture: FurnitureBox[] = [];
   private lastTransform: MapTransform | null = null;
   private dragTransform: MapTransform | null = null;
   private draggingIndex: number | null = null;
-  private lastDraggedCornerXZ: [number, number] | null = null;
+  private draggingWallIndex: number | null = null;
+  private lastDraggedWorldXZ: [number, number] | null = null;
   private draggingFurnitureId: string | null = null;
   private dragFurnOffset: [number, number] = [0, 0];
-  private onCornerDrag?: (index: number, newX: number, newZ: number, finalize?: boolean) => void;
-  private onFurnitureDrag?: (id: string, newX: number, newZ: number) => void;
 
-  constructor(
-    parent: HTMLElement,
-    onCornerDrag?: (index: number, newX: number, newZ: number, finalize?: boolean) => void,
-    onFurnitureDrag?: (id: string, newX: number, newZ: number) => void
-  ) {
-    this.onCornerDrag = onCornerDrag;
-    this.onFurnitureDrag = onFurnitureDrag;
+  private onCornerDrag?: (index: number, newX: number, newZ: number, finalize?: boolean) => void;
+  private onWallSlide?: (wallIndex: number, newX: number, newZ: number, finalize?: boolean) => void;
+  private onFurnitureDrag?: (id: string, newX: number, newZ: number) => void;
+  private onBeginFineTune?: () => void;
+  private onUndoFineTune?: () => void;
+  private onResetToAutoScan?: () => void;
+  private getFineTuneState?: () => { undoCount: number; canResetAuto: boolean };
+
+  constructor(parent: HTMLElement, callbacks: MiniMapCallbacks = {}) {
+    this.onCornerDrag = callbacks.onCornerDrag;
+    this.onWallSlide = callbacks.onWallSlide;
+    this.onFurnitureDrag = callbacks.onFurnitureDrag;
+    this.onBeginFineTune = callbacks.onBeginFineTune;
+    this.onUndoFineTune = callbacks.onUndoFineTune;
+    this.onResetToAutoScan = callbacks.onResetToAutoScan;
+    this.getFineTuneState = callbacks.getFineTuneState;
 
     this.container = document.createElement('div');
     this.container.className = 'minimap-container';
@@ -54,11 +98,26 @@ export class MiniMap {
     this.canvas.height = 160;
     this.canvas.className = 'minimap-canvas';
 
-    const header = document.createElement('div');
-    header.className = 'minimap-header';
+    this.headerEl = document.createElement('div');
+    this.headerEl.className = 'minimap-header';
 
     this.headerTitleEl = document.createElement('span');
     this.headerTitleEl.textContent = '2D PLAN';
+
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'minimap-header-actions';
+
+    this.undoBtn = document.createElement('button');
+    this.undoBtn.type = 'button';
+    this.undoBtn.className = 'btn-mini minimap-action-btn hidden';
+    this.undoBtn.textContent = '⤹ Undo';
+    this.undoBtn.title = 'Undo last fine-tune edit';
+
+    this.resetScanBtn = document.createElement('button');
+    this.resetScanBtn.type = 'button';
+    this.resetScanBtn.className = 'btn-mini minimap-action-btn hidden';
+    this.resetScanBtn.textContent = '↺ Scan';
+    this.resetScanBtn.title = 'Restore original Auto Scan floor plan';
 
     this.toggleBtn = document.createElement('button');
     this.toggleBtn.type = 'button';
@@ -66,9 +125,13 @@ export class MiniMap {
     this.toggleBtn.setAttribute('aria-label', 'Expand 2D floor plan');
     this.toggleBtn.textContent = '⛶';
 
-    header.appendChild(this.headerTitleEl);
-    header.appendChild(this.toggleBtn);
-    this.container.appendChild(header);
+    actionsWrap.appendChild(this.undoBtn);
+    actionsWrap.appendChild(this.resetScanBtn);
+    actionsWrap.appendChild(this.toggleBtn);
+
+    this.headerEl.appendChild(this.headerTitleEl);
+    this.headerEl.appendChild(actionsWrap);
+    this.container.appendChild(this.headerEl);
     this.container.appendChild(this.canvas);
     parent.appendChild(this.container);
 
@@ -76,20 +139,40 @@ export class MiniMap {
     if (!ctx) throw new Error('Could not get 2D canvas context for MiniMap');
     this.ctx = ctx;
 
-    // Prevent WebXR select events when interacting with the minimap overlay
     this.container.addEventListener('beforexrselect', (e) => {
       e.preventDefault();
     });
 
-    // Toggle expand/collapse: anywhere when compact, or header/toggle button when expanded
+    this.undoBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    this.undoBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.onUndoFineTune?.();
+      this.syncEditHeaderButtons();
+    });
+
+    this.resetScanBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    this.resetScanBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.onResetToAutoScan?.();
+      this.syncEditHeaderButtons();
+    });
+
     this.container.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (!this.isExpanded || e.target === header || e.target === this.headerTitleEl || e.target === this.toggleBtn) {
+      if (
+        !this.isExpanded ||
+        e.target === this.headerEl ||
+        e.target === this.headerTitleEl ||
+        e.target === this.toggleBtn
+      ) {
         this.toggleExpand();
       }
     });
 
-    // Interactive corner dragging on expanded 2D plan
     this.canvas.addEventListener('pointerdown', this.onCanvasPointerDown.bind(this));
     this.canvas.addEventListener('pointermove', this.onCanvasPointerMove.bind(this));
     this.canvas.addEventListener('pointerup', this.onCanvasPointerUp.bind(this));
@@ -113,10 +196,28 @@ export class MiniMap {
     }
   }
 
+  private syncEditHeaderButtons(): void {
+    const showEditControls = this.isExpanded && !this.isAutoScanMode;
+    if (!showEditControls) {
+      this.undoBtn.classList.add('hidden');
+      this.resetScanBtn.classList.add('hidden');
+      return;
+    }
+
+    const st = this.getFineTuneState?.() ?? { undoCount: 0, canResetAuto: false };
+    this.undoBtn.classList.remove('hidden');
+    this.undoBtn.disabled = st.undoCount === 0;
+    this.undoBtn.textContent = st.undoCount > 0 ? `⤹ Undo (${st.undoCount})` : '⤹ Undo';
+
+    this.resetScanBtn.classList.toggle('hidden', !st.canResetAuto);
+    this.resetScanBtn.disabled = !st.canResetAuto;
+  }
+
   public toggleExpand(): void {
     this.isExpanded = !this.isExpanded;
     this.draggingIndex = null;
-    this.lastDraggedCornerXZ = null;
+    this.draggingWallIndex = null;
+    this.lastDraggedWorldXZ = null;
     this.draggingFurnitureId = null;
     this.dragTransform = null;
 
@@ -126,7 +227,7 @@ export class MiniMap {
       this.canvas.height = Math.min(window.innerHeight * 0.52, 380);
       this.headerTitleEl.textContent = this.isAutoScanMode
         ? 'Auto Scan 2D Map • Tap ✕ to close'
-        : 'Drag corners or furniture • Tap ✕ to close';
+        : 'Drag walls or corners • Tap ✕ to close';
       this.toggleBtn.textContent = '✕';
       this.toggleBtn.setAttribute('aria-label', 'Close 2D floor plan');
       this.canvas.style.touchAction = 'none';
@@ -139,6 +240,7 @@ export class MiniMap {
       this.toggleBtn.setAttribute('aria-label', 'Expand 2D floor plan');
       this.canvas.style.touchAction = 'auto';
     }
+    this.syncEditHeaderButtons();
   }
 
   private getCanvasPoint(e: PointerEvent): { x: number; y: number } {
@@ -150,14 +252,15 @@ export class MiniMap {
   }
 
   private onCanvasPointerDown(e: PointerEvent): void {
-    if (!this.isExpanded || !this.lastTransform) return;
+    if (!this.isExpanded || !this.lastTransform || this.isAutoScanMode) return;
 
     const pt = this.getCanvasPoint(e);
     const t = this.lastTransform;
 
-    if (this.lastFloorPoints.length > 0) {
+    // 1. Hit-test corners first (18 px radius)
+    if (this.lastFloorPoints.length > 0 && this.onCornerDrag) {
       let bestIdx = -1;
-      let bestDist = 20; // hit radius in canvas px
+      let bestDist = 18;
 
       this.lastFloorPoints.forEach((p, idx) => {
         const cx = t.w / 2 + (p.x - t.centerX) * t.scale;
@@ -172,20 +275,64 @@ export class MiniMap {
       if (bestIdx !== -1) {
         e.stopPropagation();
         e.preventDefault();
+        this.onBeginFineTune?.();
         this.draggingIndex = bestIdx;
         const p = this.lastFloorPoints[bestIdx];
-        this.lastDraggedCornerXZ = [p.x, p.z];
+        this.lastDraggedWorldXZ = [p.x, p.z];
         this.dragTransform = { ...t };
         try {
           this.canvas.setPointerCapture(e.pointerId);
         } catch {
-          // Ignore if pointer capture is unavailable
+          // Ignore
         }
         return;
       }
     }
 
-    if (this.lastFurniture.length > 0 && this.onFurnitureDrag) {
+    // 2. Hit-test wall segments (14 px distance, closed polygon)
+    if (this.lastIsClosed && this.lastFloorPoints.length >= 3 && this.onWallSlide) {
+      const n = this.lastFloorPoints.length;
+      let bestWallIdx = -1;
+      let bestWallDist = 14;
+
+      for (let i = 0; i < n; i++) {
+        const p1 = this.lastFloorPoints[i];
+        const p2 = this.lastFloorPoints[(i + 1) % n];
+        const x1 = t.w / 2 + (p1.x - t.centerX) * t.scale;
+        const y1 = t.h / 2 + (p1.z - t.centerZ) * t.scale;
+        const x2 = t.w / 2 + (p2.x - t.centerX) * t.scale;
+        const y2 = t.h / 2 + (p2.z - t.centerZ) * t.scale;
+        const d = pointToSegmentDist2D(pt.x, pt.y, x1, y1, x2, y2);
+        if (d <= bestWallDist) {
+          bestWallDist = d;
+          bestWallIdx = i;
+        }
+      }
+
+      if (bestWallIdx !== -1) {
+        e.stopPropagation();
+        e.preventDefault();
+        this.onBeginFineTune?.();
+        this.draggingWallIndex = bestWallIdx;
+        const wx = t.centerX + (pt.x - t.w / 2) / t.scale;
+        const wz = t.centerZ + (pt.y - t.h / 2) / t.scale;
+        this.lastDraggedWorldXZ = [wx, wz];
+        this.dragTransform = { ...t };
+        try {
+          this.canvas.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+    }
+
+    // 3. Optional furniture drag when enabled
+    if (
+      (ENABLE_AUTO_FURNITURE || ENABLE_MANUAL_FURNITURE) &&
+      this.lastFurniture.length > 0 &&
+      this.onFurnitureDrag
+    ) {
       const wx = t.centerX + (pt.x - t.w / 2) / t.scale;
       const wz = t.centerZ + (pt.y - t.h / 2) / t.scale;
       const padM = Math.max(0.10, 8 / t.scale);
@@ -226,7 +373,6 @@ export class MiniMap {
       let wx = t.centerX + (pt.x - t.w / 2) / t.scale;
       let wz = t.centerZ + (pt.y - t.h / 2) / t.scale;
 
-      // Subtle orthogonal snap (6 px) to adjacent corners' X/Z axes
       const n = this.lastFloorPoints.length;
       if (n >= 3) {
         const snapTolM = 6 / Math.max(1, t.scale);
@@ -238,8 +384,20 @@ export class MiniMap {
         }
       }
 
-      this.lastDraggedCornerXZ = [wx, wz];
+      this.lastDraggedWorldXZ = [wx, wz];
       this.onCornerDrag(this.draggingIndex, wx, wz, false);
+      return;
+    }
+
+    if (this.draggingWallIndex !== null && this.onWallSlide) {
+      e.stopPropagation();
+      e.preventDefault();
+      const pt = this.getCanvasPoint(e);
+      const t = this.dragTransform;
+      const wx = t.centerX + (pt.x - t.w / 2) / t.scale;
+      const wz = t.centerZ + (pt.y - t.h / 2) / t.scale;
+      this.lastDraggedWorldXZ = [wx, wz];
+      this.onWallSlide(this.draggingWallIndex, wx, wz, false);
       return;
     }
 
@@ -259,17 +417,31 @@ export class MiniMap {
   }
 
   private onCanvasPointerUp(e: PointerEvent): void {
-    if (this.draggingIndex === null && this.draggingFurnitureId === null) return;
+    if (
+      this.draggingIndex === null &&
+      this.draggingWallIndex === null &&
+      this.draggingFurnitureId === null
+    ) {
+      return;
+    }
     e.stopPropagation();
     const finishedIdx = this.draggingIndex;
-    const finishedXZ = this.lastDraggedCornerXZ;
+    const finishedWallIdx = this.draggingWallIndex;
+    const finishedXZ = this.lastDraggedWorldXZ;
+
     this.draggingIndex = null;
-    this.lastDraggedCornerXZ = null;
+    this.draggingWallIndex = null;
+    this.lastDraggedWorldXZ = null;
     this.draggingFurnitureId = null;
     this.dragTransform = null;
+
     if (finishedIdx !== null && finishedXZ && this.onCornerDrag) {
       this.onCornerDrag(finishedIdx, finishedXZ[0], finishedXZ[1], true);
+    } else if (finishedWallIdx !== null && finishedXZ && this.onWallSlide) {
+      this.onWallSlide(finishedWallIdx, finishedXZ[0], finishedXZ[1], true);
     }
+    this.syncEditHeaderButtons();
+
     try {
       if (this.canvas.hasPointerCapture(e.pointerId)) {
         this.canvas.releasePointerCapture(e.pointerId);
@@ -350,9 +522,6 @@ export class MiniMap {
     }
   }
 
-  /**
-   * Render top-down 2D floor plan radar
-   */
   public render(
     floorPoints: THREE.Vector3[],
     isClosed: boolean,
@@ -366,10 +535,12 @@ export class MiniMap {
     if (this.isAutoScanMode) {
       this.isAutoScanMode = false;
       if (this.isExpanded) {
-        this.headerTitleEl.textContent = 'Drag corners or furniture • Tap ✕ to close';
+        this.headerTitleEl.textContent = 'Drag walls or corners • Tap ✕ to close';
       }
     }
+    this.syncEditHeaderButtons();
     this.lastFloorPoints = floorPoints;
+    this.lastIsClosed = isClosed;
     this.lastFurniture = furniture;
     const ctx = this.ctx;
     const w = this.canvas.width;
@@ -377,7 +548,6 @@ export class MiniMap {
 
     ctx.clearRect(0, 0, w, h);
 
-    // Determine bounding box transform (freeze during active corner drag)
     let transform: MapTransform;
     const camPos = new THREE.Vector3();
     camera.getWorldPosition(camPos);
@@ -419,7 +589,7 @@ export class MiniMap {
     const toCanvasX = (wx: number) => w / 2 + (wx - centerX) * scale;
     const toCanvasY = (wz: number) => h / 2 + (wz - centerZ) * scale;
 
-    // 2. Subtle background radar grid (1m)
+    // 1. Subtle 1m grid
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.12)';
     ctx.lineWidth = 1;
     const gridSize = 1.0 * scale;
@@ -440,7 +610,7 @@ export class MiniMap {
       }
     }
 
-    // 3. Floor Polygon Fill & Furniture Silhouettes
+    // 2. Floor polygon fill
     if (floorPoints.length >= 3) {
       ctx.beginPath();
       ctx.moveTo(toCanvasX(floorPoints[0].x), toCanvasY(floorPoints[0].z));
@@ -452,23 +622,48 @@ export class MiniMap {
       ctx.fill();
     }
 
-    this.drawFurnitureBoxes2D(furniture, toCanvasX, toCanvasY, scale, this.isExpanded);
+    if ((ENABLE_AUTO_FURNITURE || ENABLE_MANUAL_FURNITURE) && furniture.length > 0) {
+      this.drawFurnitureBoxes2D(furniture, toCanvasX, toCanvasY, scale, this.isExpanded);
+    }
 
-    // 4. Solid Wall Lines, Positioned Openings & Expanded Labels
+    // 3. Solid Wall Lines & Wall-Slide Grab Handles
     if (floorPoints.length >= 2) {
-      ctx.strokeStyle = '#00f2fe';
-      ctx.lineWidth = this.isExpanded ? 3 : 2;
-      ctx.beginPath();
-      ctx.moveTo(toCanvasX(floorPoints[0].x), toCanvasY(floorPoints[0].z));
-      for (let i = 1; i < floorPoints.length; i++) {
-        ctx.lineTo(toCanvasX(floorPoints[i].x), toCanvasY(floorPoints[i].z));
-      }
-      if (isClosed && floorPoints.length >= 3) {
-        ctx.lineTo(toCanvasX(floorPoints[0].x), toCanvasY(floorPoints[0].z));
-      }
-      ctx.stroke();
+      const segCount = isClosed && floorPoints.length >= 3 ? floorPoints.length : floorPoints.length - 1;
+      for (let i = 0; i < segCount; i++) {
+        const p1 = floorPoints[i];
+        const p2 = floorPoints[(i + 1) % floorPoints.length];
+        const x1 = toCanvasX(p1.x);
+        const y1 = toCanvasY(p1.z);
+        const x2 = toCanvasX(p2.x);
+        const y2 = toCanvasY(p2.z);
+        const isWallDragging = this.draggingWallIndex === i;
 
-      if (isClosed && floorPoints.length >= 3 && openings.length > 0) {
+        ctx.strokeStyle = isWallDragging ? '#34d399' : '#00f2fe';
+        ctx.lineWidth = isWallDragging ? 4.5 : this.isExpanded ? 3 : 2;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+
+        if (this.isExpanded && isClosed) {
+          const mx = (x1 + x2) * 0.5;
+          const my = (y1 + y2) * 0.5;
+          ctx.fillStyle = isWallDragging ? '#ffffff' : 'rgba(15, 23, 42, 0.95)';
+          ctx.strokeStyle = isWallDragging ? '#10b981' : '#38bdf8';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(mx, my, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      if (
+        (ENABLE_AUTO_OPENINGS || ENABLE_MANUAL_OPENINGS) &&
+        isClosed &&
+        floorPoints.length >= 3 &&
+        openings.length > 0
+      ) {
         this.drawWallOpenings2D(
           openings,
           (wi) => {
@@ -487,26 +682,18 @@ export class MiniMap {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        for (let i = 0; i < floorPoints.length - 1; i++) {
+        for (let i = 0; i < segCount; i++) {
           const p1 = floorPoints[i];
-          const p2 = floorPoints[i + 1];
+          const p2 = floorPoints[(i + 1) % floorPoints.length];
           const mx = (toCanvasX(p1.x) + toCanvasX(p2.x)) / 2;
           const my = (toCanvasY(p1.z) + toCanvasY(p2.z)) / 2;
           const d = calculateHorizontalDistance(p1, p2);
-          ctx.fillText(formatDistance(d, unitSystem), mx, my - 8);
-        }
-        if (isClosed && floorPoints.length >= 3) {
-          const pLast = floorPoints[floorPoints.length - 1];
-          const pFirst = floorPoints[0];
-          const mx = (toCanvasX(pLast.x) + toCanvasX(pFirst.x)) / 2;
-          const my = (toCanvasY(pLast.z) + toCanvasY(pFirst.z)) / 2;
-          const d = calculateHorizontalDistance(pLast, pFirst);
-          ctx.fillText(formatDistance(d, unitSystem), mx, my - 8);
+          ctx.fillText(formatDistance(d, unitSystem), mx, my - 11);
         }
       }
     }
 
-    // 5. Live Line to Reticle
+    // 4. Live Line to Reticle
     if (!isClosed && floorPoints.length > 0 && reticlePos) {
       const lastP = floorPoints[floorPoints.length - 1];
       ctx.save();
@@ -520,7 +707,7 @@ export class MiniMap {
       ctx.restore();
     }
 
-    // 6. Corner Anchor Dots, Numbers, and Interior Angles
+    // 5. Corner Anchor Dots, Numbers, and Interior Angles
     floorPoints.forEach((p, idx) => {
       const cx = toCanvasX(p.x);
       const cy = toCanvasY(p.z);
@@ -559,7 +746,7 @@ export class MiniMap {
       }
     });
 
-    // 7. Reticle target on radar
+    // 6. Reticle target on radar
     if (reticlePos) {
       const rx = toCanvasX(reticlePos.x);
       const ry = toCanvasY(reticlePos.z);
@@ -570,7 +757,7 @@ export class MiniMap {
       ctx.stroke();
     }
 
-    // 8. Camera Position & User View Cone
+    // 7. Camera Position & User View Cone
     const camX = toCanvasX(camPos.x);
     const camY = toCanvasY(camPos.z);
 
@@ -598,7 +785,6 @@ export class MiniMap {
     ctx.fill();
     ctx.restore();
 
-    // 9. Area readout badge inside minimap
     if (floorPoints.length >= 3) {
       const area = calculateShoelaceArea(floorPoints);
       ctx.fillStyle = '#38bdf8';
@@ -608,9 +794,6 @@ export class MiniMap {
     }
   }
 
-  /**
-   * Render live Auto Scan 2D radar: walked camera trail, confidence-colored walls, furniture, openings, and camera cone.
-   */
   public renderAutoScan(
     shell: ShellEstimate | null,
     cameraPathXZ: Float32Array,
@@ -624,8 +807,10 @@ export class MiniMap {
       if (this.isExpanded) {
         this.headerTitleEl.textContent = 'Auto Scan 2D Map • Tap ✕ to close';
       }
+      this.syncEditHeaderButtons();
     }
     this.lastFloorPoints = [];
+    this.lastIsClosed = false;
     this.lastFurniture = [];
     const ctx = this.ctx;
     const w = this.canvas.width;
@@ -664,7 +849,6 @@ export class MiniMap {
     const toX = (wx: number) => w * 0.5 + (wx - centerX) * scale;
     const toY = (wz: number) => h * 0.5 + (wz - centerZ) * scale;
 
-    // Subtle 1m radar grid
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.12)';
     ctx.lineWidth = 1;
     const g = scale;
@@ -683,7 +867,6 @@ export class MiniMap {
       }
     }
 
-    // Walked camera path
     if (cameraPathXZ.length >= 4) {
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
       ctx.lineWidth = 1.5;
@@ -695,7 +878,6 @@ export class MiniMap {
       ctx.stroke();
     }
 
-    // Detected shell fill + furniture + confidence-colored walls + openings
     if (shell && shell.valid && shell.cornersXZ.length >= 3) {
       ctx.beginPath();
       ctx.moveTo(toX(shell.cornersXZ[0][0]), toY(shell.cornersXZ[0][1]));
@@ -706,7 +888,9 @@ export class MiniMap {
       ctx.fillStyle = 'rgba(0, 242, 254, 0.12)';
       ctx.fill();
 
-      this.drawFurnitureBoxes2D(furniture, toX, toY, scale, this.isExpanded);
+      if (ENABLE_AUTO_FURNITURE && furniture.length > 0) {
+        this.drawFurnitureBoxes2D(furniture, toX, toY, scale, this.isExpanded);
+      }
 
       const wallColorMap = {
         low: '#ef4444',
@@ -722,7 +906,7 @@ export class MiniMap {
         ctx.stroke();
       }
 
-      if (openings.length > 0) {
+      if (ENABLE_AUTO_OPENINGS && openings.length > 0) {
         this.drawWallOpenings2D(
           openings,
           (wi) => {
@@ -733,9 +917,20 @@ export class MiniMap {
           toY
         );
       }
+
+      if (this.isExpanded) {
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = 'bold 10px system-ui';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (const wall of shell.walls) {
+          const mx = (toX(wall.p1[0]) + toX(wall.p2[0])) * 0.5;
+          const my = (toY(wall.p1[1]) + toY(wall.p2[1])) * 0.5;
+          ctx.fillText(formatDistance(wall.lengthM, unitSystem), mx, my - 9);
+        }
+      }
     }
 
-    // Camera cone
     const camDir = new THREE.Vector3();
     camera.getWorldDirection(camDir);
     const yaw = Math.atan2(camDir.z, camDir.x);

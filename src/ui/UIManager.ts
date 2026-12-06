@@ -1,4 +1,12 @@
 import * as THREE from 'three';
+import {
+  ENABLE_CEILING_AND_VOLUME,
+  ENABLE_GLB_EXPORT,
+  ENABLE_MANUAL_FURNITURE,
+  ENABLE_MANUAL_OPENINGS,
+  ENABLE_SURFACE_TEXTURES,
+  PURE_2D_FLOORPLAN_MODE
+} from '../config/features';
 import { RoomManager, RoomMetrics } from '../measurement/RoomManager';
 import { DepthDiagnostics } from '../xr/DepthExplorer';
 import { formatDistance, formatArea, formatVolume, calculateHorizontalDistance } from '../measurement/math';
@@ -147,15 +155,47 @@ export class UIManager {
       }
     });
 
-    this.miniMap = new MiniMap(
-      this.els.arOverlay,
-      (index, wx, wz, finalize) => {
+    this.miniMap = new MiniMap(this.els.arOverlay, {
+      onBeginFineTune: () => {
+        this.roomManager.beginFineTuneGesture();
+      },
+      onCornerDrag: (index, wx, wz, finalize) => {
         this.roomManager.updateFloorPoint(index, wx, wz, Boolean(finalize));
       },
-      (id, wx, wz) => {
+      onWallSlide: (wallIndex, wx, wz, finalize) => {
+        this.roomManager.slideWallSegment(wallIndex, wx, wz, Boolean(finalize));
+      },
+      onFurnitureDrag: (id, wx, wz) => {
         this.roomManager.updateFurniture(id, { centerXZ: [wx, wz], source: 'manual' });
+      },
+      onUndoFineTune: () => {
+        if (this.roomManager.undoFineTune()) {
+          this.showToast('Undid last floor plan adjustment');
+        }
+      },
+      onResetToAutoScan: () => {
+        if (this.roomManager.resetToAutoScanBaseline()) {
+          this.showToast('Restored original Auto Scan floor plan');
+        }
+      },
+      getFineTuneState: () => ({
+        undoCount: this.roomManager.getFineTuneUndoCount(),
+        canResetAuto: this.roomManager.canResetToAutoScan()
+      })
+    });
+
+    if (PURE_2D_FLOORPLAN_MODE) {
+      if (!ENABLE_MANUAL_OPENINGS && !ENABLE_MANUAL_FURNITURE) {
+        this.els.btnOpenings.classList.add('hidden');
       }
-    );
+      if (!ENABLE_GLB_EXPORT) {
+        this.els.btnDownloadGlb?.classList.add('hidden');
+      }
+      const modalTitle = document.getElementById('export-modal-title');
+      if (modalTitle) {
+        modalTitle.textContent = '2D Floor Plan Summary & Export';
+      }
+    }
 
     this.syncToggleButtons();
     this.initToolbarFocusFallback();
@@ -831,14 +871,22 @@ export class UIManager {
         case 'COMPLETED':
           this.els.statusBadge.textContent = 'Complete';
           this.els.statusBadge.className = 'status-pill state-complete';
-          this.els.instructionText.textContent =
-            'Room complete! Inspect 3D wireframe, drag corners/furniture in 2D Plan, or Edit Model.';
+          this.els.instructionText.textContent = PURE_2D_FLOORPLAN_MODE
+            ? '2D Floor Plan ready! Tap 2D Plan to slide walls, drag corners, or undo edits.'
+            : 'Room complete! Inspect 3D wireframe, drag corners/furniture in 2D Plan, or Edit Model.';
           this.els.btnPinPoint.textContent = '🔄 Start New Room';
           this.els.btnPinPoint.className = 'btn-hud btn-hud-restart';
           this.els.btnCloseFloor.disabled = true;
-          this.els.btnUndo.setAttribute('aria-disabled', 'false');
+          this.els.btnUndo.setAttribute(
+            'aria-disabled',
+            String(PURE_2D_FLOORPLAN_MODE && !this.roomManager.canUndoFineTune())
+          );
           break;
       }
+    }
+
+    if (this.roomManager.canUndoFineTune()) {
+      this.els.btnUndo.setAttribute('aria-disabled', 'false');
     }
 
     const unit = metrics.unitSystem;
@@ -848,17 +896,29 @@ export class UIManager {
     this.els.readoutArea.textContent =
       metrics.floorArea > 0 ? formatArea(metrics.floorArea, unit, false) : '--';
 
-    this.els.readoutHeight.textContent =
-      metrics.ceilingHeight > 0 ? formatDistance(metrics.ceilingHeight, unit) : '--';
+    if (PURE_2D_FLOORPLAN_MODE) {
+      this.els.readoutHeight.textContent =
+        metrics.perimeter > 0 ? formatDistance(metrics.perimeter, unit) : '--';
+      this.els.readoutVolume.textContent =
+        metrics.pointCount > 0 ? String(metrics.pointCount) : '--';
+    } else {
+      this.els.readoutHeight.textContent =
+        metrics.ceilingHeight > 0 ? formatDistance(metrics.ceilingHeight, unit) : '--';
 
-    this.els.readoutVolume.textContent =
-      metrics.volume > 0 ? formatVolume(metrics.volume, unit, false) : '--';
+      this.els.readoutVolume.textContent =
+        metrics.volume > 0 ? formatVolume(metrics.volume, unit, false) : '--';
+    }
 
     const openingsLabelSpan = this.els.btnOpenings.querySelector('span:last-child');
     if (openingsLabelSpan) {
       const totalItems = metrics.openingsCount + metrics.furnitureCount;
       openingsLabelSpan.textContent =
         totalItems > 0 ? `Edit (${totalItems})` : 'Edit Model';
+    }
+
+    if (PURE_2D_FLOORPLAN_MODE) {
+      this.els.wallAreaSummary.classList.add('hidden');
+      return;
     }
 
     const parts: string[] = [];
@@ -944,6 +1004,108 @@ export class UIManager {
 
     const totalSavedArea = savedRooms.reduce((acc, r) => acc + r.metrics.floorAreaSqMeters, 0);
     const totalSavedVol = savedRooms.reduce((acc, r) => acc + r.metrics.roomVolumeCuMeters, 0);
+    const totalSavedPerim = savedRooms.reduce((acc, r) => acc + r.metrics.floorPerimeterMeters, 0);
+
+    if (PURE_2D_FLOORPLAN_MODE) {
+      const segCount = isClosed ? floorPts.length : Math.max(0, floorPts.length - 1);
+      const wallRowsHtml =
+        segCount === 0
+          ? '<div class="list-item-row" style="color:#94a3b8;">Scan or pin at least 2 corners to list wall lengths.</div>'
+          : Array.from({ length: segCount }, (_, idx) => {
+              const p1 = floorPts[idx];
+              const p2 = floorPts[(idx + 1) % floorPts.length];
+              const len = calculateHorizontalDistance(p1, p2);
+              const nextNum = ((idx + 1) % floorPts.length) + 1;
+              return `
+              <div class="list-item-row">
+                <span>Wall #${idx + 1} (#${idx + 1} → #${nextNum})</span>
+                <strong>${this.escapeHtml(formatDistance(len, unit))}</strong>
+              </div>`;
+            }).join('');
+
+      this.els.modalContent.innerHTML = `
+      <div class="summary-grid">
+        <div class="summary-item">
+          <span class="label">Floor Area</span>
+          <span class="val highlight">${data.metrics.formatted.floorArea}</span>
+        </div>
+        <div class="summary-item">
+          <span class="label">Perimeter</span>
+          <span class="val highlight">${data.metrics.formatted.floorPerimeter}</span>
+        </div>
+        <div class="summary-item">
+          <span class="label">Corners / Walls</span>
+          <span class="val">${floorPts.length}</span>
+        </div>
+        <div class="summary-item">
+          <span class="label">Unit System</span>
+          <span class="val">${unit === 'imperial' ? 'Imperial (ft)' : 'Metric (m)'}</span>
+        </div>
+      </div>
+
+      <section class="modal-section">
+        <div class="modal-section-title">Wall Dimensions (${segCount})</div>
+        <div class="list-stack">${wallRowsHtml}</div>
+      </section>
+
+      <section class="modal-section">
+        <div class="modal-section-title">Save &amp; Multi-Room History (${savedRooms.length})</div>
+        <div class="save-room-row">
+          <input id="room-name-input" class="modal-input" type="text" value="${this.escapeHtml(this.currentRoomNameDraft)}" placeholder="Room name (e.g. Living Room)" aria-label="Room name" />
+          <button type="button" id="btn-save-room" class="btn-mini">💾 Save to History</button>
+        </div>
+        ${
+          savedRooms.length > 0
+            ? `<div style="font-size:0.74rem; color:#94a3b8;">Total Saved: <strong style="color:#00f2fe;">${formatArea(totalSavedArea, unit, false)}</strong> • <strong style="color:#00f2fe;">${formatDistance(totalSavedPerim, unit)}</strong></div>`
+            : ''
+        }
+        <div class="list-stack">
+          ${
+            savedRooms.length === 0
+              ? '<div class="list-item-row" style="color:#94a3b8;">No saved rooms yet.</div>'
+              : savedRooms
+                  .map(
+                    (r) => `
+              <div class="list-item-row">
+                <div>
+                  <strong>${this.escapeHtml(r.name)}</strong>
+                  <div style="font-size:0.7rem; color:#94a3b8;">${formatArea(r.metrics.floorAreaSqMeters, unit, false)} • ${formatDistance(r.metrics.floorPerimeterMeters, unit)}</div>
+                </div>
+                <div class="list-item-actions">
+                  <button type="button" class="btn-mini" data-load-room="${this.escapeHtml(r.id)}">Load</button>
+                  <button type="button" class="btn-mini btn-mini-danger" data-delete-room="${this.escapeHtml(r.id)}">Delete</button>
+                </div>
+              </div>`
+                  )
+                  .join('')
+          }
+        </div>
+      </section>
+
+      <section class="modal-section">
+        <div class="modal-section-title">2D Corner Coordinates (Meters)</div>
+        <div class="coords-list">
+          ${
+            data.floorCoordinates.length === 0
+              ? '<div class="coord-row" style="color:#94a3b8;">No corners recorded yet</div>'
+              : data.floorCoordinates
+                  .map(
+                    (c) => `
+            <div class="coord-row">
+              <span class="coord-tag">Corner #${c.index}</span>
+              <span>X: ${c.x.toFixed(3)}m, Z: ${c.z.toFixed(3)}m</span>
+            </div>`
+                  )
+                  .join('')
+          }
+        </div>
+      </section>
+      `;
+
+      this.bindModalBodyEvents();
+      return;
+    }
+
     const isImperial = unit === 'imperial';
     const unitShort = isImperial ? 'ft' : 'm';
     const mToUnit = isImperial ? 1 / 0.3048 : 1;
@@ -1025,7 +1187,7 @@ export class UIManager {
         </div>
       </div>
 
-      <section id="modal-openings-section" class="modal-section">
+      ${ENABLE_MANUAL_OPENINGS ? `<section id="modal-openings-section" class="modal-section">` : `<section id="modal-openings-section" class="modal-section hidden">`}
         <div class="modal-section-title">Doors &amp; Windows (${data.openings.length}${openingsSubBadge})</div>
         <div class="preset-row">
           <button type="button" class="btn-chip btn-chip-mark" data-start-mark="door" ${isClosed ? '' : 'disabled title="Close room perimeter first"'}>🎯 Mark Door on Wall (2 Taps)</button>
@@ -1113,7 +1275,7 @@ export class UIManager {
         </div>
       </section>
 
-      <section id="modal-furniture-section" class="modal-section">
+      ${ENABLE_MANUAL_FURNITURE ? `<section id="modal-furniture-section" class="modal-section">` : `<section id="modal-furniture-section" class="modal-section hidden">`}
         <div class="modal-section-title">Furniture Silhouettes (${data.furniture.length})</div>
         <div class="preset-row">
           <button type="button" class="btn-chip" data-preset-furn="Counter:1.8:0.6:0.9">+ Counter (${formatDistance(1.8, unit)}×${formatDistance(0.6, unit)})</button>
@@ -1173,7 +1335,7 @@ export class UIManager {
         </div>
       </section>
 
-      <section class="modal-section">
+      ${ENABLE_SURFACE_TEXTURES ? `<section class="modal-section">` : `<section class="modal-section hidden">`}
         <div class="modal-section-title">Surface Photos (3D Textures)</div>
         <div class="list-stack">
           ${
@@ -1212,7 +1374,7 @@ export class UIManager {
         </div>
       </section>
 
-      <section class="modal-section">
+      ${ENABLE_SURFACE_TEXTURES ? `<section class="modal-section">` : `<section class="modal-section hidden">`}
         <div class="modal-section-title">Save &amp; Multi-Room History (${savedRooms.length})</div>
         <div class="save-room-row">
           <input id="room-name-input" class="modal-input" type="text" value="${this.escapeHtml(this.currentRoomNameDraft)}" placeholder="Room name (e.g. Kitchen)" aria-label="Room name" />
@@ -1246,7 +1408,7 @@ export class UIManager {
         </div>
       </section>
 
-      <section class="modal-section">
+      ${ENABLE_SURFACE_TEXTURES ? `<section class="modal-section">` : `<section class="modal-section hidden">`}
         <div class="modal-section-title">Pinned Coordinates (Meters)</div>
         <div class="coords-list">
           ${data.floorCoordinates
@@ -1259,13 +1421,15 @@ export class UIManager {
             )
             .join('')}
           ${
-            data.ceilingCoordinate
-              ? `
+            ENABLE_CEILING_AND_VOLUME
+              ? data.ceilingCoordinate
+                ? `
             <div class="coord-row highlight">
               <span class="coord-tag">Ceiling</span>
               <span>X: ${data.ceilingCoordinate.x.toFixed(3)}m, Y: ${data.ceilingCoordinate.y.toFixed(3)}m, Z: ${data.ceilingCoordinate.z.toFixed(3)}m</span>
             </div>`
-              : '<div class="coord-row" style="color:#94a3b8;">Ceiling point not yet recorded</div>'
+                : '<div class="coord-row" style="color:#94a3b8;">Ceiling point not yet recorded</div>'
+              : ''
           }
         </div>
       </section>

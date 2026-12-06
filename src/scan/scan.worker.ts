@@ -1,3 +1,4 @@
+import { ENABLE_AUTO_FURNITURE, ENABLE_AUTO_OPENINGS } from '../config/features';
 import { WorkerInMessage, WorkerOutMessage } from './ScanTypes';
 import { VoxelGrid } from './VoxelGrid';
 import { ShellEstimator } from './ShellEstimator';
@@ -18,6 +19,7 @@ ctx.onmessage = (e: MessageEvent<WorkerInMessage>) => {
   if (msg.type === 'RESET') {
     currentScanId = msg.scanId;
     grid.reset();
+    ShellEstimator.reset();
     lastEstimateAt = 0;
     return;
   }
@@ -35,8 +37,8 @@ ctx.onmessage = (e: MessageEvent<WorkerInMessage>) => {
     lastEstimateAt = now;
 
     const { shell, stats } = ShellEstimator.estimateShell(grid);
-    const furniture = FurnitureDetector.detectFurniture(grid, shell);
-    const openings = OpeningDetector.detectOpenings(grid, shell);
+    const furniture = ENABLE_AUTO_FURNITURE ? FurnitureDetector.detectFurniture(grid, shell) : [];
+    const openings = ENABLE_AUTO_OPENINGS ? OpeningDetector.detectOpenings(grid, shell) : [];
     const cloud = grid.exportPreviewPointCloud(1800, shell.floorY, shell.ceilingY);
     const previewPositions = cloud.positions.slice();
     const previewColors = cloud.colors.slice();

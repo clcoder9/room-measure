@@ -1,3 +1,4 @@
+import { PURE_2D_FLOORPLAN_MODE } from '../config/features';
 import { UnitSystem, formatArea, formatDistance } from '../measurement/math';
 import { ScanStats, ShellEstimate } from '../scan/ScanTypes';
 import { ScanVisuals } from '../scan/ScanVisuals';
@@ -154,13 +155,20 @@ export class AutoScanHUD {
       goodCount === totalWalls ? 'badge badge-success' : 'badge badge-warning';
 
     this.valAreaEl.textContent = formatArea(shell.floorAreaSqM, unitSystem, false);
-    if (shell.ceilingY !== null) {
-      this.valHeightEl.textContent = formatDistance(shell.ceilingY - shell.floorY, unitSystem);
+    if (PURE_2D_FLOORPLAN_MODE) {
+      this.valHeightEl.textContent = formatDistance(shell.perimeterM, unitSystem);
+      this.valWallsEl.textContent = `🟢${goodCount} 🟡${medCount} 🔴${lowCount}`;
+      const avgSig = stats.avgSigmaCm ?? 9.9;
+      this.valPassesEl.textContent = `${stats.distinctViewpoints}p • ±${avgSig.toFixed(1)}cm`;
     } else {
-      this.valHeightEl.textContent = `~${formatDistance(shell.provisionalCeilingY - shell.floorY, unitSystem)}?`;
+      if (shell.ceilingY !== null) {
+        this.valHeightEl.textContent = formatDistance(shell.ceilingY - shell.floorY, unitSystem);
+      } else {
+        this.valHeightEl.textContent = `~${formatDistance(shell.provisionalCeilingY - shell.floorY, unitSystem)}?`;
+      }
+      this.valWallsEl.textContent = `🟢${goodCount} 🟡${medCount} 🔴${lowCount} • 🪑${furnitureCount} 🚪${openingsCount}`;
+      this.valPassesEl.textContent = `${stats.distinctViewpoints}p / ${stats.voxelCount}vox`;
     }
-    this.valWallsEl.textContent = `🟢${goodCount} 🟡${medCount} 🔴${lowCount} • 🪑${furnitureCount} 🚪${openingsCount}`;
-    this.valPassesEl.textContent = `${stats.distinctViewpoints}p / ${stats.voxelCount}vox`;
 
     this.btnFinishEl.disabled = shell.cornersXZ.length < 3;
 

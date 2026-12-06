@@ -760,7 +760,8 @@ export class XRManager {
           frame,
           this.xrRefSpace,
           this.renderer.xr.getCamera(),
-          timestamp
+          timestamp,
+          rawHitWorldPos
         );
       }
 

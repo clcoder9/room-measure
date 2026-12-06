@@ -1,5 +1,6 @@
 import './style.css';
 import * as THREE from 'three';
+import { PURE_2D_FLOORPLAN_MODE } from './config/features';
 import { XRManager } from './xr/XRManager';
 import { UIManager, UIElements } from './ui/UIManager';
 import { SnapshotManager } from './ui/SnapshotManager';
@@ -341,7 +342,9 @@ function initApp(): void {
       xrManager.setAutoScanActive(false);
       syncModeUI();
       uiManager.showToast(
-        shell.ceilingY !== null
+        PURE_2D_FLOORPLAN_MODE
+          ? '2D floor plan ready! Tap 2D Plan to slide walls or drag corners.'
+          : shell.ceilingY !== null
           ? `3D wireframe ready (${furn.length} furniture, ${ops.length} openings)!`
           : 'Floor walls locked! Aim at wall top to pin ceiling height'
       );
