@@ -254,6 +254,7 @@ function initApp(): void {
     },
     onRenderFrame: (reticlePos, camera) => {
       if (!uiManager) return;
+      uiManager.updateLiveMarkers(camera);
       if (xrManager.isAutoScanActive()) {
         const sc = xrManager.getScanController();
         uiManager.renderAutoScanMiniMap(
@@ -319,6 +320,14 @@ function initApp(): void {
     },
     onLandingShown: () => {
       spikeOverlayUI.refreshLandingSavedCard();
+    },
+    hasUnsavedAutoScanData: () => {
+      if (!xrManager.isAutoScanActive()) return false;
+      const sc = xrManager.getScanController();
+      return Boolean(sc.getLatestShell()?.valid) || sc.getLatestCameraPathXZ().length > 0;
+    },
+    onMarkerDragStateChange: (dragging) => {
+      xrManager.setOrbitControlsEnabled(!dragging);
     }
   });
 
@@ -343,7 +352,7 @@ function initApp(): void {
       syncModeUI();
       uiManager.showToast(
         PURE_2D_FLOORPLAN_MODE
-          ? '2D floor plan ready! Tap 2D Plan to slide walls or drag corners.'
+          ? '2D floor plan ready! Drag corners or wall handles in camera view to fine-tune.'
           : shell.ceilingY !== null
           ? `3D wireframe ready (${furn.length} furniture, ${ops.length} openings)!`
           : 'Floor walls locked! Aim at wall top to pin ceiling height'

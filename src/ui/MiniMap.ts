@@ -49,6 +49,8 @@ function pointToSegmentDist2D(
   return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
 }
 
+const COMPACT_SIZE = 100;
+
 export class MiniMap {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -57,8 +59,10 @@ export class MiniMap {
   private headerTitleEl: HTMLElement;
   private undoBtn: HTMLButtonElement;
   private resetScanBtn: HTMLButtonElement;
+  private collapseBtn: HTMLButtonElement;
   private toggleBtn: HTMLButtonElement;
   private isExpanded = false;
+  private isCollapsed = false;
   private isAutoScanMode = false;
 
   private lastFloorPoints: THREE.Vector3[] = [];
@@ -95,15 +99,15 @@ export class MiniMap {
     this.container.title = 'Tap to expand 2D Floor Plan';
 
     this.canvas = document.createElement('canvas');
-    this.canvas.width = 160;
-    this.canvas.height = 160;
+    this.canvas.width = COMPACT_SIZE;
+    this.canvas.height = COMPACT_SIZE;
     this.canvas.className = 'minimap-canvas';
 
     this.headerEl = document.createElement('div');
     this.headerEl.className = 'minimap-header';
 
     this.headerTitleEl = document.createElement('span');
-    this.headerTitleEl.textContent = '2D PLAN';
+    this.headerTitleEl.textContent = '2D';
 
     const actionsWrap = document.createElement('div');
     actionsWrap.className = 'minimap-header-actions';
@@ -120,6 +124,13 @@ export class MiniMap {
     this.resetScanBtn.textContent = '↺ Scan';
     this.resetScanBtn.title = 'Restore original Auto Scan floor plan';
 
+    this.collapseBtn = document.createElement('button');
+    this.collapseBtn.type = 'button';
+    this.collapseBtn.className = 'minimap-toggle minimap-collapse-btn';
+    this.collapseBtn.setAttribute('aria-label', 'Hide 2D mini-map');
+    this.collapseBtn.title = 'Hide 2D mini-map';
+    this.collapseBtn.textContent = '−';
+
     this.toggleBtn = document.createElement('button');
     this.toggleBtn.type = 'button';
     this.toggleBtn.className = 'minimap-toggle';
@@ -128,6 +139,7 @@ export class MiniMap {
 
     actionsWrap.appendChild(this.undoBtn);
     actionsWrap.appendChild(this.resetScanBtn);
+    actionsWrap.appendChild(this.collapseBtn);
     actionsWrap.appendChild(this.toggleBtn);
 
     this.headerEl.appendChild(this.headerTitleEl);
@@ -162,8 +174,20 @@ export class MiniMap {
       this.syncEditHeaderButtons();
     });
 
+    this.collapseBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    this.collapseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleCollapse();
+    });
+
     this.container.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (this.isCollapsed) {
+        this.toggleCollapse();
+        return;
+      }
       if (
         !this.isExpanded ||
         e.target === this.headerEl ||
@@ -199,6 +223,9 @@ export class MiniMap {
 
   private syncEditHeaderButtons(): void {
     const showEditControls = this.isExpanded && !this.isAutoScanMode;
+    this.collapseBtn.classList.toggle('hidden', this.isExpanded || this.isCollapsed);
+    this.toggleBtn.classList.toggle('hidden', this.isCollapsed);
+
     if (!showEditControls) {
       this.undoBtn.classList.add('hidden');
       this.resetScanBtn.classList.add('hidden');
@@ -214,7 +241,33 @@ export class MiniMap {
     this.resetScanBtn.disabled = !st.canResetAuto;
   }
 
+  public toggleCollapse(): void {
+    if (this.isExpanded) {
+      this.toggleExpand();
+    }
+    this.isCollapsed = !this.isCollapsed;
+    this.container.classList.toggle('collapsed', this.isCollapsed);
+    this.canvas.classList.toggle('hidden', this.isCollapsed);
+
+    if (this.isCollapsed) {
+      this.headerTitleEl.textContent = '🗺️ 2D';
+      this.container.title = 'Tap to show 2D mini-map';
+      this.container.setAttribute('aria-label', 'Show 2D mini-map');
+    } else {
+      this.headerTitleEl.textContent = '2D';
+      this.container.title = 'Tap to expand 2D Floor Plan';
+      this.container.removeAttribute('aria-label');
+    }
+    this.syncEditHeaderButtons();
+  }
+
   public toggleExpand(): void {
+    if (this.isCollapsed) {
+      this.isCollapsed = false;
+      this.container.classList.remove('collapsed');
+      this.canvas.classList.remove('hidden');
+    }
+
     this.isExpanded = !this.isExpanded;
     this.draggingIndex = null;
     this.draggingWallIndex = null;
@@ -235,9 +288,9 @@ export class MiniMap {
       this.canvas.style.touchAction = 'none';
     } else {
       this.container.classList.remove('expanded');
-      this.canvas.width = 160;
-      this.canvas.height = 160;
-      this.headerTitleEl.textContent = '2D PLAN';
+      this.canvas.width = COMPACT_SIZE;
+      this.canvas.height = COMPACT_SIZE;
+      this.headerTitleEl.textContent = '2D';
       this.toggleBtn.textContent = '⛶';
       this.toggleBtn.setAttribute('aria-label', 'Expand 2D floor plan');
       this.canvas.style.touchAction = 'auto';
@@ -578,6 +631,7 @@ export class MiniMap {
     this.lastFloorPoints = floorPoints;
     this.lastIsClosed = isClosed;
     this.lastFurniture = furniture;
+    if (this.isCollapsed) return;
     const ctx = this.ctx;
     const w = this.canvas.width;
     const h = this.canvas.height;
@@ -796,7 +850,7 @@ export class MiniMap {
 
       ctx.fillStyle = isMergeTarget ? '#fbbf24' : idx === 0 ? '#10b981' : '#00f2fe';
       ctx.beginPath();
-      ctx.arc(cx, cy, this.isExpanded ? 7 : 4, 0, Math.PI * 2);
+      ctx.arc(cx, cy, this.isExpanded ? 7 : 3, 0, Math.PI * 2);
       ctx.fill();
 
       if (this.isExpanded) {
@@ -826,7 +880,7 @@ export class MiniMap {
       ctx.strokeStyle = isSnapped ? '#10b981' : '#00f2fe';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.arc(rx, ry, this.isExpanded ? 7 : 5, 0, Math.PI * 2);
+      ctx.arc(rx, ry, this.isExpanded ? 7 : 4, 0, Math.PI * 2);
       ctx.stroke();
     }
 
@@ -842,7 +896,7 @@ export class MiniMap {
     ctx.translate(camX, camY);
     ctx.rotate(yaw);
 
-    const coneLength = this.isExpanded ? 32 : 18;
+    const coneLength = this.isExpanded ? 32 : 13;
     const fovAngle = Math.PI / 4;
 
     ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
@@ -854,16 +908,16 @@ export class MiniMap {
 
     ctx.fillStyle = '#38bdf8';
     ctx.beginPath();
-    ctx.arc(0, 0, this.isExpanded ? 5 : 3.5, 0, Math.PI * 2);
+    ctx.arc(0, 0, this.isExpanded ? 5 : 3, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
     if (floorPoints.length >= 3) {
       const area = calculateShoelaceArea(floorPoints);
       ctx.fillStyle = '#38bdf8';
-      ctx.font = 'bold 10px system-ui';
+      ctx.font = this.isExpanded ? 'bold 10px system-ui' : 'bold 9px system-ui';
       ctx.textAlign = 'left';
-      ctx.fillText(formatArea(area, unitSystem, false), 6, h - 8);
+      ctx.fillText(formatArea(area, unitSystem, false), 5, h - 6);
     }
   }
 
@@ -885,6 +939,7 @@ export class MiniMap {
     this.lastFloorPoints = [];
     this.lastIsClosed = false;
     this.lastFurniture = [];
+    if (this.isCollapsed) return;
     const ctx = this.ctx;
     const w = this.canvas.width;
     const h = this.canvas.height;
@@ -1013,20 +1068,20 @@ export class MiniMap {
     ctx.fillStyle = 'rgba(56, 189, 248, 0.28)';
     ctx.beginPath();
     ctx.moveTo(0, 0);
-    ctx.arc(0, 0, this.isExpanded ? 28 : 16, -Math.PI / 4, Math.PI / 4);
+    ctx.arc(0, 0, this.isExpanded ? 28 : 13, -Math.PI / 4, Math.PI / 4);
     ctx.closePath();
     ctx.fill();
     ctx.fillStyle = '#38bdf8';
     ctx.beginPath();
-    ctx.arc(0, 0, this.isExpanded ? 5 : 3.5, 0, Math.PI * 2);
+    ctx.arc(0, 0, this.isExpanded ? 5 : 3, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
     if (shell && shell.valid) {
       ctx.fillStyle = '#38bdf8';
-      ctx.font = 'bold 10px system-ui';
+      ctx.font = this.isExpanded ? 'bold 10px system-ui' : 'bold 9px system-ui';
       ctx.textAlign = 'left';
-      ctx.fillText(formatArea(shell.floorAreaSqM, unitSystem, false), 6, h - 8);
+      ctx.fillText(formatArea(shell.floorAreaSqM, unitSystem, false), 5, h - 6);
     }
   }
 }

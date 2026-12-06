@@ -11,6 +11,7 @@ import { RoomManager, RoomMetrics } from '../measurement/RoomManager';
 import { DepthDiagnostics } from '../xr/DepthExplorer';
 import { formatDistance, formatArea, formatVolume, calculateHorizontalDistance } from '../measurement/math';
 import { MiniMap } from './MiniMap';
+import { LiveMarkerOverlay } from './LiveMarkerOverlay';
 import { SnapshotManager } from './SnapshotManager';
 import { FurnitureBox, ShellEstimate, SurfaceTextureMode, WallOpening } from '../scan/ScanTypes';
 import { exportRoomToGLB } from '../export/RoomGLBExporter';
@@ -72,6 +73,7 @@ export class UIManager {
   private els: UIElements;
   private roomManager: RoomManager;
   private miniMap: MiniMap;
+  private liveMarkerOverlay: LiveMarkerOverlay;
   private snapshotManager?: SnapshotManager;
   private currentScreenshotBlob: Blob | null = null;
   private currentScreenshotUrl: string | null = null;
@@ -89,13 +91,17 @@ export class UIManager {
   private onAutoScanToggleRequested?: () => void;
   private onBeforeCopy?: (targetId: string) => void;
   private onLandingShown?: () => void;
+  private hasUnsavedAutoScanData?: () => boolean;
+  private onMarkerDragStateChange?: (dragging: boolean) => void;
   private btnOpenHelp: HTMLButtonElement | null;
   private helpModal: HTMLDialogElement | null;
   private helpCloseBtn: HTMLButtonElement | null;
+  private confirmModal: HTMLDialogElement | null;
+  private confirmModalTitle: HTMLElement | null;
+  private confirmModalMessage: HTMLElement | null;
+  private confirmModalOk: HTMLButtonElement | null;
   private photoFileInput: HTMLInputElement;
   private pendingTextureSurfaceKey: string | null = null;
-  private pendingNewRoomConfirmUntil = 0;
-  private pendingNewRoomTimer: number | null = null;
 
   constructor(
     els: UIElements,
@@ -108,6 +114,8 @@ export class UIManager {
       onAutoScanToggleRequested?: () => void;
       onBeforeCopy?: (targetId: string) => void;
       onLandingShown?: () => void;
+      hasUnsavedAutoScanData?: () => boolean;
+      onMarkerDragStateChange?: (dragging: boolean) => void;
     }
   ) {
     this.els = els;
@@ -119,12 +127,18 @@ export class UIManager {
     this.onAutoScanToggleRequested = callbacks.onAutoScanToggleRequested;
     this.onBeforeCopy = callbacks.onBeforeCopy;
     this.onLandingShown = callbacks.onLandingShown;
+    this.hasUnsavedAutoScanData = callbacks.hasUnsavedAutoScanData;
+    this.onMarkerDragStateChange = callbacks.onMarkerDragStateChange;
     this.btnOpenHelp =
       els.btnOpenHelp ?? (document.getElementById('btn-open-help') as HTMLButtonElement | null);
     this.helpModal =
       els.helpModal ?? (document.getElementById('help-modal') as HTMLDialogElement | null);
     this.helpCloseBtn =
       els.helpCloseBtn ?? (document.getElementById('help-close-btn') as HTMLButtonElement | null);
+    this.confirmModal = document.getElementById('confirm-modal') as HTMLDialogElement | null;
+    this.confirmModalTitle = document.getElementById('confirm-modal-title');
+    this.confirmModalMessage = document.getElementById('confirm-modal-message');
+    this.confirmModalOk = document.getElementById('confirm-modal-ok') as HTMLButtonElement | null;
 
     this.photoFileInput = document.createElement('input');
     this.photoFileInput.type = 'file';
@@ -152,6 +166,40 @@ export class UIManager {
       } catch (err) {
         console.error('[Texture] Failed to process image:', err);
         this.showToast('Could not read photo');
+      }
+    });
+
+    this.liveMarkerOverlay = new LiveMarkerOverlay(this.els.arOverlay, {
+      onBeginFineTune: () => {
+        this.roomManager.beginFineTuneGesture();
+      },
+      onCornerDrag: (index, wx, wz, finalize) => {
+        const beforeCount = this.roomManager.getFloorPoints().length;
+        this.roomManager.updateFloorPoint(index, wx, wz, finalize);
+        if (finalize) {
+          const afterCount = this.roomManager.getFloorPoints().length;
+          if (afterCount < beforeCount) {
+            this.showToast(`Merged corners (${afterCount} walls)`);
+          }
+        }
+      },
+      onWallSlide: (wallIndex, wx, wz, finalize) => {
+        const beforeCount = this.roomManager.getFloorPoints().length;
+        this.roomManager.slideWallSegment(wallIndex, wx, wz, finalize);
+        if (finalize) {
+          const afterCount = this.roomManager.getFloorPoints().length;
+          if (afterCount < beforeCount) {
+            this.showToast(`Merged corners (${afterCount} walls)`);
+          }
+        }
+      },
+      onTapCloseCorner: () => {
+        if (this.roomManager.closeFloor()) {
+          this.showToast('Floor polygon closed!');
+        }
+      },
+      onDragStateChange: (dragging) => {
+        this.onMarkerDragStateChange?.(dragging);
       }
     });
 
@@ -232,13 +280,54 @@ export class UIManager {
     return this.miniMap;
   }
 
-  public isInteractionBlocked(): boolean {
+  private isOverlayPanelBlockingMarkers(): boolean {
     return (
       !this.els.exportModal.classList.contains('hidden') ||
       !this.els.screenshotModal.classList.contains('hidden') ||
       Boolean(this.helpModal?.open) ||
+      Boolean(this.confirmModal?.open) ||
       this.miniMap.isExpandedView()
     );
+  }
+
+  public isInteractionBlocked(): boolean {
+    return this.isOverlayPanelBlockingMarkers() || this.liveMarkerOverlay.isDragging();
+  }
+
+  private hasMeasurementsToLose(includeAutoScan = false): boolean {
+    if (this.roomManager.getFloorPoints().length > 0) return true;
+    if (includeAutoScan && this.hasUnsavedAutoScanData?.()) return true;
+    return false;
+  }
+
+  private requestConfirmation(options: {
+    title: string;
+    message: string;
+    confirmLabel: string;
+  }): Promise<boolean> {
+    const dialog = this.confirmModal;
+    if (!dialog) {
+      return Promise.resolve(window.confirm(`${options.title}\n\n${options.message}`));
+    }
+
+    if (this.confirmModalTitle) this.confirmModalTitle.textContent = options.title;
+    if (this.confirmModalMessage) this.confirmModalMessage.textContent = options.message;
+    if (this.confirmModalOk) this.confirmModalOk.textContent = options.confirmLabel;
+
+    if (dialog.open) {
+      dialog.close('cancel');
+    }
+    dialog.returnValue = '';
+
+    return new Promise((resolve) => {
+      const onClose = () => {
+        const confirmed = dialog.returnValue === 'confirm';
+        dialog.returnValue = '';
+        resolve(confirmed);
+      };
+      dialog.addEventListener('close', onClose, { once: true });
+      dialog.showModal();
+    });
   }
 
   private initHelpDialogHandlers(): void {
@@ -484,6 +573,9 @@ export class UIManager {
     blockXRSelect(this.els.instructionBanner);
     blockXRSelect(this.els.exportModal);
     blockXRSelect(this.els.screenshotModal);
+    if (this.confirmModal) {
+      blockXRSelect(this.confirmModal);
+    }
 
     // Screenshot Controls
     this.els.btnHudScreenshot.addEventListener('click', (e) => {
@@ -508,33 +600,31 @@ export class UIManager {
 
     this.els.btnRestartSession.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (this.hasMeasurementsToLose(true)) {
+        const confirmed = await this.requestConfirmation({
+          title: 'Start New Session?',
+          message: 'Your current unsaved measurements will be lost.',
+          confirmLabel: 'Start New Session'
+        });
+        if (!confirmed) return;
+      }
+      this.liveMarkerOverlay.cancelDrag();
       await this.onRestartSessionRequested();
       this.showToast('New session started from here!');
     });
 
-    this.els.btnPinPoint.addEventListener('click', (e) => {
+    this.els.btnPinPoint.addEventListener('click', async (e) => {
       e.stopPropagation();
       if (!this.roomManager.isMarkingOpening() && this.roomManager.getState() === 'COMPLETED') {
-        const now = Date.now();
-        if (now > this.pendingNewRoomConfirmUntil && this.roomManager.getFloorPoints().length > 0) {
-          this.pendingNewRoomConfirmUntil = now + 3200;
-          this.els.btnPinPoint.textContent = '⚠️ Tap Again to Clear Room';
-          this.showToast('Tap again to clear room and start new measurement');
-          if (this.pendingNewRoomTimer !== null) {
-            clearTimeout(this.pendingNewRoomTimer);
-          }
-          this.pendingNewRoomTimer = window.setTimeout(() => {
-            this.pendingNewRoomTimer = null;
-            this.pendingNewRoomConfirmUntil = 0;
-            this.renderMetrics(this.roomManager.getMetrics());
-          }, 3200);
-          return;
+        if (this.hasMeasurementsToLose(false)) {
+          const confirmed = await this.requestConfirmation({
+            title: 'Start New Room?',
+            message: 'Your current unsaved room measurements will be cleared.',
+            confirmLabel: 'Start New Room'
+          });
+          if (!confirmed) return;
         }
-        if (this.pendingNewRoomTimer !== null) {
-          clearTimeout(this.pendingNewRoomTimer);
-          this.pendingNewRoomTimer = null;
-        }
-        this.pendingNewRoomConfirmUntil = 0;
+        this.liveMarkerOverlay.cancelDrag();
         this.roomManager.reset();
         this.showToast('Starting new room measurement');
       } else {
@@ -559,8 +649,17 @@ export class UIManager {
       this.announceToolbarStatus('Last point undone');
     });
 
-    this.els.btnReset.addEventListener('click', (e) => {
+    this.els.btnReset.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (this.hasMeasurementsToLose(false)) {
+        const confirmed = await this.requestConfirmation({
+          title: 'Reset Measurement?',
+          message: 'Your current unsaved measurements will be cleared.',
+          confirmLabel: 'Reset'
+        });
+        if (!confirmed) return;
+      }
+      this.liveMarkerOverlay.cancelDrag();
       this.roomManager.reset();
       this.showToast('Measurement reset');
       this.announceToolbarStatus('Measurement reset');
@@ -601,8 +700,17 @@ export class UIManager {
       this.onAutoScanToggleRequested?.();
     });
 
-    this.els.btnModalRestart.addEventListener('click', (e) => {
+    this.els.btnModalRestart.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (this.hasMeasurementsToLose(false)) {
+        const confirmed = await this.requestConfirmation({
+          title: 'Start New Room?',
+          message: 'Your current unsaved room measurements will be cleared.',
+          confirmLabel: 'Start New Room'
+        });
+        if (!confirmed) return;
+      }
+      this.liveMarkerOverlay.cancelDrag();
       this.closeExportModal();
       this.roomManager.reset();
       this.showToast('Starting new room measurement');
@@ -774,6 +882,8 @@ export class UIManager {
   }
 
   public showLandingScreen(): void {
+    this.liveMarkerOverlay.cancelDrag();
+    this.confirmModal?.close('cancel');
     this.els.arOverlay.classList.add('hidden');
     this.els.landingScreen.classList.remove('hidden');
     this.closeExportModal();
@@ -886,8 +996,8 @@ export class UIManager {
           this.els.statusBadge.textContent = 'Complete';
           this.els.statusBadge.className = 'status-pill state-complete';
           this.els.instructionText.textContent = PURE_2D_FLOORPLAN_MODE
-            ? '2D Floor Plan ready! Tap 2D Plan to slide walls, drag corners, or undo edits.'
-            : 'Room complete! Inspect 3D wireframe, drag corners/furniture in 2D Plan, or Edit Model.';
+            ? '2D Floor Plan ready! Drag corners or wall handles in camera view to fine-tune.'
+            : 'Room complete! Drag corners or wall handles in camera view, or Edit Model.';
           this.els.btnPinPoint.textContent = '🔄 Start New Room';
           this.els.btnPinPoint.className = 'btn-hud btn-hud-restart';
           this.els.btnCloseFloor.disabled = true;
@@ -996,7 +1106,25 @@ export class UIManager {
     );
   }
 
+  public updateLiveMarkers(camera: THREE.Camera): void {
+    const visible =
+      !this.spikeUIMode &&
+      !this.autoScanUIMode &&
+      !this.roomManager.isMarkingOpening() &&
+      !this.isOverlayPanelBlockingMarkers();
+
+    this.liveMarkerOverlay.update(
+      this.roomManager.getFloorPoints(),
+      this.roomManager.isClosed(),
+      camera,
+      visible,
+      this.roomManager.getUnitSystem(),
+      this.roomManager.getOrthoSnapEnabled()
+    );
+  }
+
   private openExportModal(focusSection?: 'openings'): void {
+    this.liveMarkerOverlay.cancelDrag();
     this.renderExportModalBody();
     this.els.exportModal.classList.remove('hidden');
 

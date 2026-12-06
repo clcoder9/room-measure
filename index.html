@@ -213,7 +213,8 @@
           <section class="modal-section">
             <div class="modal-section-title">Live Session Tools</div>
             <ul class="help-tools-list">
-              <li><strong>2D Radar Plan:</strong> Tap top-right mini-map to expand &amp; drag corners to fine-tune.</li>
+              <li><strong>Live Camera Drag:</strong> Drag corner rings or wall midpoints directly in the camera view to fine-tune positions.</li>
+              <li><strong>2D Mini-Map:</strong> Compact corner radar that can be collapsed (−) or expanded for an overhead plan view.</li>
               <li><strong>Doors &amp; Windows (Openings):</strong> Subtract presets or custom openings for Net Wall Area.</li>
               <li><strong>Export, 3D &amp; Photos:</strong> Attach surface photos and export Blender-ready walkable <code>.glb</code> models, JSON (importable in 3D Viewer), SVG blueprints, or AR snapshots.</li>
             </ul>
@@ -523,6 +524,18 @@
           </div>
         </div>
       </div>
+
+      <!-- Native Confirmation Modal Dialog (inside #ar-overlay for WebXR dom-overlay) -->
+      <dialog id="confirm-modal" class="confirm-dialog" closedby="any" aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-message">
+        <div class="confirm-dialog-shell">
+          <h2 id="confirm-modal-title">Are you sure?</h2>
+          <p id="confirm-modal-message" class="confirm-dialog-message"></p>
+          <form method="dialog" class="confirm-dialog-actions">
+            <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+            <button type="submit" id="confirm-modal-ok" value="confirm" class="btn btn-danger">Confirm</button>
+          </form>
+        </div>
+      </dialog>
     </div>
 
     <script type="module" src="./src/main.ts"></script>

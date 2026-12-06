@@ -180,6 +180,12 @@ export class XRManager {
     return this.sessionHasDepth;
   }
 
+  public setOrbitControlsEnabled(enabled: boolean): void {
+    if (this.orbitControls) {
+      this.orbitControls.enabled = enabled;
+    }
+  }
+
   private syncSceneVisualVisibility(): void {
     this.visuals.visible = !this.autoScanActive && !this.spikeModeActive;
   }
@@ -1092,6 +1098,10 @@ export class XRManager {
 
   private onPointerDownSim(e: PointerEvent): void {
     if (!this.isSimulatedMode) return;
+    if (this.isInteractionBlocked?.()) {
+      this.simPointerDownPos = { x: e.clientX, y: e.clientY, button: -1 };
+      return;
+    }
     this.simPointerDownPos = { x: e.clientX, y: e.clientY, button: e.button };
   }
 

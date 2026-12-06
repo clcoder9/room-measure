@@ -847,7 +847,7 @@ export class RoomManager {
   }
 
   public beginFineTuneGesture(): void {
-    if (this.floorPoints.length < 3) return;
+    if (this.floorPoints.length < 1) return;
     this.fineTuneUndoStack.push(this.floorPoints.map((p) => p.clone()));
     if (this.fineTuneUndoStack.length > 30) {
       this.fineTuneUndoStack.shift();
@@ -865,7 +865,7 @@ export class RoomManager {
 
   public undoFineTune(): boolean {
     const prev = this.fineTuneUndoStack.pop();
-    if (!prev || prev.length < 3) return false;
+    if (!prev || prev.length < 1) return false;
     this.floorPoints = prev.map((p) => p.clone());
     this.furnitureFootprintDirty = true;
     this.syncVisuals();
