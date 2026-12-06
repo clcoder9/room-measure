@@ -68,6 +68,7 @@ export class MiniMap {
   private dragTransform: MapTransform | null = null;
   private draggingIndex: number | null = null;
   private draggingWallIndex: number | null = null;
+  private mergeTargetIndex: number | null = null;
   private lastDraggedWorldXZ: [number, number] | null = null;
   private draggingFurnitureId: string | null = null;
   private dragFurnOffset: [number, number] = [0, 0];
@@ -217,6 +218,7 @@ export class MiniMap {
     this.isExpanded = !this.isExpanded;
     this.draggingIndex = null;
     this.draggingWallIndex = null;
+    this.mergeTargetIndex = null;
     this.lastDraggedWorldXZ = null;
     this.draggingFurnitureId = null;
     this.dragTransform = null;
@@ -373,14 +375,47 @@ export class MiniMap {
       let wx = t.centerX + (pt.x - t.w / 2) / t.scale;
       let wz = t.centerZ + (pt.y - t.h / 2) / t.scale;
 
+      this.mergeTargetIndex = null;
       const n = this.lastFloorPoints.length;
-      if (n >= 3) {
-        const snapTolM = 6 / Math.max(1, t.scale);
-        const adjIndices = [(this.draggingIndex - 1 + n) % n, (this.draggingIndex + 1) % n];
+      const minVerts = this.lastIsClosed ? 3 : 2;
+      if (n > minVerts) {
+        const adjIndices: number[] = [];
+        if (this.lastIsClosed || this.draggingIndex > 0) {
+          adjIndices.push((this.draggingIndex - 1 + n) % n);
+        }
+        if (this.lastIsClosed || this.draggingIndex + 1 < n) {
+          adjIndices.push((this.draggingIndex + 1) % n);
+        }
+
+        // Priority 1: Snap & mark for corner merge when dragged onto an adjacent corner
+        let bestMergeDistPx = Infinity;
+        let bestMergeIdx: number | null = null;
         for (const ai of adjIndices) {
+          if (ai === this.draggingIndex) continue;
           const ap = this.lastFloorPoints[ai];
-          if (Math.abs(wx - ap.x) <= snapTolM) wx = ap.x;
-          if (Math.abs(wz - ap.z) <= snapTolM) wz = ap.z;
+          const apCx = t.w / 2 + (ap.x - t.centerX) * t.scale;
+          const apCz = t.h / 2 + (ap.z - t.centerZ) * t.scale;
+          const distPx = Math.hypot(pt.x - apCx, pt.y - apCz);
+          const distM = Math.hypot(wx - ap.x, wz - ap.z);
+          if ((distPx <= 22 || distM <= 0.16) && distPx < bestMergeDistPx) {
+            bestMergeDistPx = distPx;
+            bestMergeIdx = ai;
+          }
+        }
+
+        if (bestMergeIdx !== null) {
+          const mp = this.lastFloorPoints[bestMergeIdx];
+          wx = mp.x;
+          wz = mp.z;
+          this.mergeTargetIndex = bestMergeIdx;
+        } else if (n >= 3) {
+          // Priority 2: Axis alignment snap to adjacent corners
+          const snapTolM = 6 / Math.max(1, t.scale);
+          for (const ai of adjIndices) {
+            const ap = this.lastFloorPoints[ai];
+            if (Math.abs(wx - ap.x) <= snapTolM) wx = ap.x;
+            if (Math.abs(wz - ap.z) <= snapTolM) wz = ap.z;
+          }
         }
       }
 
@@ -431,6 +466,7 @@ export class MiniMap {
 
     this.draggingIndex = null;
     this.draggingWallIndex = null;
+    this.mergeTargetIndex = null;
     this.lastDraggedWorldXZ = null;
     this.draggingFurnitureId = null;
     this.dragTransform = null;
@@ -712,8 +748,45 @@ export class MiniMap {
       const cx = toCanvasX(p.x);
       const cy = toCanvasY(p.z);
       const isDraggingThis = this.draggingIndex === idx;
+      let isWallFlushMerge = false;
+      if (this.draggingWallIndex !== null && isClosed && floorPoints.length > 4) {
+        const wA = this.draggingWallIndex;
+        const wB = (wA + 1) % floorPoints.length;
+        const wPrev = (wA - 1 + floorPoints.length) % floorPoints.length;
+        const wNext = (wB + 1) % floorPoints.length;
+        if (
+          (idx === wA && calculateHorizontalDistance(floorPoints[wA], floorPoints[wPrev]) <= 0.04) ||
+          (idx === wB && calculateHorizontalDistance(floorPoints[wB], floorPoints[wNext]) <= 0.04)
+        ) {
+          isWallFlushMerge = true;
+        }
+      }
+      const isMergeTarget = this.mergeTargetIndex === idx || isWallFlushMerge;
 
-      if (isDraggingThis) {
+      if (isMergeTarget) {
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 15, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.save();
+        ctx.font = 'bold 10px system-ui';
+        const pillText = '⚡ Merge';
+        const pillW = ctx.measureText(pillText).width + 10;
+        const pillH = 16;
+        const pillX = cx - pillW / 2;
+        const pillY = Math.max(4, cy - 34);
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.95)';
+        ctx.beginPath();
+        ctx.roundRect(pillX, pillY, pillW, pillH, 4);
+        ctx.fill();
+        ctx.fillStyle = '#0f172a';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(pillText, cx, pillY + pillH / 2);
+        ctx.restore();
+      } else if (isDraggingThis) {
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -721,7 +794,7 @@ export class MiniMap {
         ctx.stroke();
       }
 
-      ctx.fillStyle = idx === 0 ? '#10b981' : '#00f2fe';
+      ctx.fillStyle = isMergeTarget ? '#fbbf24' : idx === 0 ? '#10b981' : '#00f2fe';
       ctx.beginPath();
       ctx.arc(cx, cy, this.isExpanded ? 7 : 4, 0, Math.PI * 2);
       ctx.fill();

@@ -874,8 +874,11 @@ export class RoomManager {
   }
 
   public canResetToAutoScan(): boolean {
-    if (!this.autoScanBaselinePoints || this.autoScanBaselinePoints.length !== this.floorPoints.length) {
+    if (!this.autoScanBaselinePoints || this.autoScanBaselinePoints.length < 3) {
       return false;
+    }
+    if (this.floorPoints.length !== this.autoScanBaselinePoints.length) {
+      return true;
     }
     for (let i = 0; i < this.floorPoints.length; i++) {
       if (
@@ -931,67 +934,173 @@ export class RoomManager {
     const nx = -tz;
     const nz = tx;
 
-    const delta = (targetWorldX - A.x) * nx + (targetWorldZ - A.z) * nz;
-    if (Math.abs(delta) < 1e-5) return;
+    let delta = (targetWorldX - A.x) * nx + (targetWorldZ - A.z) * nz;
 
-    const axShift = A.x + delta * nx;
-    const azShift = A.z + delta * nz;
-    const bxShift = B.x + delta * nx;
-    const bzShift = B.z + delta * nz;
+    // Magnetic flush snap onto adjacent parallel wall when n > 4 (collapses fake steps cleanly)
+    if (n > 4) {
+      let bestSnapDelta: number | null = null;
+      let bestSnapDiff = 0.08;
 
-    const solveEndpoint = (
-      anchorX: number,
-      anchorZ: number,
-      otherX: number,
-      otherZ: number,
-      shiftedX: number,
-      shiftedZ: number
-    ): [number, number] | null => {
-      const adx = anchorX - otherX;
-      const adz = anchorZ - otherZ;
-      const aLen = Math.hypot(adx, adz);
-      if (aLen < 0.05) return [shiftedX, shiftedZ];
-
-      // Intersect ray (other + s * ad) with wall line (shifted + t * tVec)
-      const det = adx * (-tz) - adz * (-tx);
-      if (Math.abs(det) < 1e-4 * aLen) {
-        return [shiftedX, shiftedZ];
+      const iPrev2 = (iPrev - 1 + n) % n;
+      const PPrev2 = this.floorPoints[iPrev2];
+      const prev2Len = Math.hypot(PPrev.x - PPrev2.x, PPrev.z - PPrev2.z);
+      if (
+        prev2Len >= 0.08 &&
+        Math.abs((PPrev.x - PPrev2.x) * nx + (PPrev.z - PPrev2.z) * nz) <= 0.06 * prev2Len
+      ) {
+        const deltaToPrev = (PPrev.x - A.x) * nx + (PPrev.z - A.z) * nz;
+        const diff = Math.abs(delta - deltaToPrev);
+        if (diff <= bestSnapDiff) {
+          bestSnapDiff = diff;
+          bestSnapDelta = deltaToPrev;
+        }
       }
-      const rx = shiftedX - otherX;
-      const rz = shiftedZ - otherZ;
-      const s = (rx * (-tz) - rz * (-tx)) / det;
-      const candX = otherX + s * adx;
-      const candZ = otherZ + s * adz;
-      const newLen = Math.hypot(candX - otherX, candZ - otherZ);
-      if (s <= 0 || newLen < 0.15) return null;
-      return [candX, candZ];
-    };
 
-    const newA = solveEndpoint(A.x, A.z, PPrev.x, PPrev.z, axShift, azShift);
-    const newB = solveEndpoint(B.x, B.z, PNext.x, PNext.z, bxShift, bzShift);
-    if (!newA || !newB) return;
-    if (Math.hypot(newB[0] - newA[0], newB[1] - newA[1]) < 0.15) return;
+      const iNext2 = (iNext + 1) % n;
+      const PNext2 = this.floorPoints[iNext2];
+      const next2Len = Math.hypot(PNext2.x - PNext.x, PNext2.z - PNext.z);
+      if (
+        next2Len >= 0.08 &&
+        Math.abs((PNext2.x - PNext.x) * nx + (PNext2.z - PNext.z) * nz) <= 0.06 * next2Len
+      ) {
+        const deltaToNext = (PNext.x - B.x) * nx + (PNext.z - B.z) * nz;
+        const diff = Math.abs(delta - deltaToNext);
+        if (diff <= bestSnapDiff) {
+          bestSnapDelta = deltaToNext;
+        }
+      }
 
-    this.floorPoints[iA].x = newA[0];
-    this.floorPoints[iA].z = newA[1];
-    this.floorPoints[iB].x = newB[0];
-    this.floorPoints[iB].z = newB[1];
-    this.furnitureFootprintDirty = true;
+      if (bestSnapDelta !== null) {
+        delta = bestSnapDelta;
+      }
+    }
+
+    if (Math.abs(delta) >= 1e-5) {
+      const axShift = A.x + delta * nx;
+      const azShift = A.z + delta * nz;
+      const bxShift = B.x + delta * nx;
+      const bzShift = B.z + delta * nz;
+      const minAdjLen = n > 4 ? 0 : 0.15;
+
+      const solveEndpoint = (
+        anchorX: number,
+        anchorZ: number,
+        otherX: number,
+        otherZ: number,
+        shiftedX: number,
+        shiftedZ: number
+      ): [number, number] | null => {
+        const adx = anchorX - otherX;
+        const adz = anchorZ - otherZ;
+        const aLen = Math.hypot(adx, adz);
+        if (aLen < 0.05) return [shiftedX, shiftedZ];
+
+        // Intersect ray (other + s * ad) with wall line (shifted + t * tVec)
+        const det = adx * (-tz) - adz * (-tx);
+        if (Math.abs(det) < 1e-4 * aLen) {
+          return [shiftedX, shiftedZ];
+        }
+        const rx = shiftedX - otherX;
+        const rz = shiftedZ - otherZ;
+        const s = (rx * (-tz) - rz * (-tx)) / det;
+        const candX = otherX + s * adx;
+        const candZ = otherZ + s * adz;
+        const newLen = Math.hypot(candX - otherX, candZ - otherZ);
+        if (s < -1e-4 || newLen < minAdjLen) return null;
+        return [candX, candZ];
+      };
+
+      const newA = solveEndpoint(A.x, A.z, PPrev.x, PPrev.z, axShift, azShift);
+      const newB = solveEndpoint(B.x, B.z, PNext.x, PNext.z, bxShift, bzShift);
+      if (!newA || !newB) return;
+      if (Math.hypot(newB[0] - newA[0], newB[1] - newA[1]) < 0.15) return;
+
+      this.floorPoints[iA].x = newA[0];
+      this.floorPoints[iA].z = newA[1];
+      this.floorPoints[iB].x = newB[0];
+      this.floorPoints[iB].z = newB[1];
+      this.furnitureFootprintDirty = true;
+    }
 
     if (finalize) {
-      this.clampPositionedOpeningsForCorner(iA);
-      this.clampPositionedOpeningsForCorner(iB);
+      const survivorIdx = this.cleanupFloorPolygonAfterEdit(iA);
+      this.clampPositionedOpeningsForCorner(survivorIdx);
+      this.clampPositionedOpeningsForCorner((survivorIdx + 1) % this.floorPoints.length);
     }
 
     this.syncVisuals();
     this.notifyState();
   }
 
+  /**
+   * Merges coincident adjacent corners (<= 0.16 m) and absorbs near-straight collinear
+   * or hairline foldback vertices (<= 5° from 180° or 0°) after manual editing.
+   */
+  private cleanupFloorPolygonAfterEdit(preferKeepIndex?: number): number {
+    let keepCursor = preferKeepIndex ?? 0;
+    const minVerts = this.isFloorClosed ? 3 : 2;
+
+    while (this.floorPoints.length > minVerts) {
+      const n = this.floorPoints.length;
+      let removedIdx = -1;
+      let replaceWithIdx = 0;
+
+      const edgeLimit = this.isFloorClosed ? n : n - 1;
+      for (let i = 0; i < edgeLimit; i++) {
+        const j = (i + 1) % n;
+        if (calculateHorizontalDistance(this.floorPoints[i], this.floorPoints[j]) <= 0.16) {
+          if (keepCursor === j) {
+            removedIdx = i;
+            replaceWithIdx = j;
+          } else {
+            removedIdx = j;
+            replaceWithIdx = i;
+          }
+          break;
+        }
+      }
+
+      if (removedIdx < 0 && this.isFloorClosed && n > 3) {
+        for (let i = 0; i < n; i++) {
+          const prev = this.floorPoints[(i - 1 + n) % n];
+          const curr = this.floorPoints[i];
+          const next = this.floorPoints[(i + 1) % n];
+          const angleDeg = calculateInteriorAngleDeg(prev, curr, next);
+          if (Math.abs(180 - angleDeg) <= 5.0 || angleDeg <= 5.0) {
+            removedIdx = i;
+            replaceWithIdx = (i + 1) % n;
+            break;
+          }
+        }
+      }
+
+      if (removedIdx < 0) break;
+
+      this.floorPoints.splice(removedIdx, 1);
+      const newReplaceIdx = replaceWithIdx > removedIdx ? replaceWithIdx - 1 : replaceWithIdx;
+      if (keepCursor === removedIdx) {
+        keepCursor = newReplaceIdx;
+      } else if (keepCursor > removedIdx) {
+        keepCursor--;
+      }
+      this.furnitureFootprintDirty = true;
+    }
+
+    const finalCount = this.floorPoints.length;
+    if (this.openings.length > 0) {
+      this.openings = this.openings.filter(
+        (op) => op.wallIndex === undefined || (op.wallIndex >= 0 && op.wallIndex < finalCount)
+      );
+    }
+
+    return Math.max(0, Math.min(finalCount - 1, keepCursor));
+  }
+
   private clampPositionedOpeningsForCorner(index: number): void {
     if (!this.isFloorClosed || this.floorPoints.length < 3) return;
     const n = this.floorPoints.length;
     for (const op of this.openings) {
-      if (op.wallIndex === undefined) continue;
+      if (op.wallIndex === undefined || op.wallIndex < 0 || op.wallIndex >= n) continue;
       if (op.wallIndex === index || (op.wallIndex + 1) % n === index) {
         const p1 = this.floorPoints[op.wallIndex];
         const p2 = this.floorPoints[(op.wallIndex + 1) % n];
@@ -1021,9 +1130,32 @@ export class RoomManager {
     this.floorPoints[index].z = newZ;
     this.furnitureFootprintDirty = true;
 
-    // Only clamp positioned openings once drag finalizes so transient drags do not shrink widths
+    // Only merge/clean and clamp openings once drag finalizes so transient drags do not mutate vertex count
     if (finalize) {
-      this.clampPositionedOpeningsForCorner(index);
+      let preferKeep = index;
+      const n = this.floorPoints.length;
+      const minVerts = this.isFloorClosed ? 3 : 2;
+      if (n > minVerts) {
+        const adj: number[] = [];
+        if (this.isFloorClosed || index > 0) adj.push((index - 1 + n) % n);
+        if (this.isFloorClosed || index + 1 < n) adj.push((index + 1) % n);
+        let bestDist = 0.16;
+        for (const ai of adj) {
+          if (ai === index) continue;
+          const d = calculateHorizontalDistance(this.floorPoints[index], this.floorPoints[ai]);
+          if (d <= bestDist) {
+            bestDist = d;
+            preferKeep = ai;
+          }
+        }
+        if (preferKeep !== index) {
+          this.floorPoints[index].x = this.floorPoints[preferKeep].x;
+          this.floorPoints[index].z = this.floorPoints[preferKeep].z;
+        }
+      }
+
+      const survivorIdx = this.cleanupFloorPolygonAfterEdit(preferKeep);
+      this.clampPositionedOpeningsForCorner(survivorIdx);
     }
 
     this.syncVisuals();

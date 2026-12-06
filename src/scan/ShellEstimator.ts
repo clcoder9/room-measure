@@ -173,15 +173,29 @@ function simplifyOrthogonalLoop(rawPts: [number, number][], minStepM = 0.28): [n
     const lenNext = Math.hypot(vNextX, vNextY);
     const dot = vPrevX * vNextX + vPrevY * vNextY;
 
+    const isEdgeVertical = Math.abs(pB[0] - pA[0]) < Math.abs(pB[1] - pA[1]);
     if (dot < 0) {
       if (pts.length - 2 >= 4) {
+        // Align the shorter flanking edge onto the longer edge's perpendicular axis before removing U-turn
+        if (lenPrev >= lenNext) {
+          if (isEdgeVertical) {
+            pNext[1] = pA[1];
+          } else {
+            pNext[0] = pA[0];
+          }
+        } else {
+          if (isEdgeVertical) {
+            pPrev[1] = pB[1];
+          } else {
+            pPrev[0] = pB[0];
+          }
+        }
         const filtered = pts.filter((_, idx) => idx !== iA && idx !== iB);
         pts = mergeCollinearOrtho(filtered);
         continue;
       }
     }
 
-    const isEdgeVertical = Math.abs(pB[0] - pA[0]) < Math.abs(pB[1] - pA[1]);
     if (lenPrev >= lenNext) {
       if (isEdgeVertical) {
         pB[1] = pA[1];
@@ -203,6 +217,143 @@ function simplifyOrthogonalLoop(rawPts: [number, number][], minStepM = 0.28): [n
   }
 
   return mergeCollinearOrtho(pts);
+}
+
+function cleanOrthogonalPolygon(rawPts: [number, number][]): [number, number][] {
+  let pts = simplifyOrthogonalLoop(rawPts, 0.08);
+  for (let iter = 0; iter < 32 && pts.length > 3; iter++) {
+    const n = pts.length;
+    let removeIdx = -1;
+    for (let i = 0; i < n; i++) {
+      const prev = pts[(i - 1 + n) % n];
+      const curr = pts[i];
+      const next = pts[(i + 1) % n];
+      const v1x = prev[0] - curr[0];
+      const v1y = prev[1] - curr[1];
+      const v2x = next[0] - curr[0];
+      const v2y = next[1] - curr[1];
+      const l1 = Math.hypot(v1x, v1y);
+      const l2 = Math.hypot(v2x, v2y);
+      if (l1 < 1e-4 || l2 < 1e-4) {
+        removeIdx = i;
+        break;
+      }
+      const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (l1 * l2)));
+      const angleDeg = (Math.acos(cos) * 180) / Math.PI;
+      if (Math.abs(180 - angleDeg) <= 8.0 || angleDeg <= 8.0) {
+        removeIdx = i;
+        break;
+      }
+    }
+    if (removeIdx < 0) break;
+    pts.splice(removeIdx, 1);
+  }
+  return mergeCollinearOrtho(pts);
+}
+
+function suppressArtificialSteps(
+  rawPts: [number, number][],
+  uvVoxels: UVWallVoxel[]
+): [number, number][] {
+  let pts = cleanOrthogonalPolygon(rawPts);
+  if (pts.length <= 4) return pts;
+
+  const scoreWallSupport = (
+    a: [number, number],
+    b: [number, number]
+  ): { voxelCount: number; passes: number; weight: number } => {
+    const isVert = Math.abs(b[0] - a[0]) < Math.abs(b[1] - a[1]);
+    const coord = isVert ? (a[0] + b[0]) * 0.5 : (a[1] + b[1]) * 0.5;
+    const tMin = isVert ? Math.min(a[1], b[1]) : Math.min(a[0], b[0]);
+    const tMax = isVert ? Math.max(a[1], b[1]) : Math.max(a[0], b[0]);
+    let voxelCount = 0;
+    let weight = 0;
+    let passMask = 0;
+    for (let i = 0; i < uvVoxels.length; i++) {
+      const vx = uvVoxels[i];
+      if (isVert ? Math.abs(vx.nu) < 0.55 : Math.abs(vx.nv) < 0.55) continue;
+      const perpCoord = isVert ? vx.u : vx.v;
+      if (Math.abs(perpCoord - coord) > 0.14) continue;
+      const tangCoord = isVert ? vx.v : vx.u;
+      if (tangCoord < tMin - 0.08 || tangCoord > tMax + 0.08) continue;
+      voxelCount++;
+      weight += vx.weight;
+      passMask |= vx.viewpointMask;
+    }
+    return { voxelCount, passes: popcount32(passMask), weight };
+  };
+
+  for (let iter = 0; iter < 32 && pts.length > 4; iter++) {
+    const n = pts.length;
+    let bestIdx = -1;
+    let bestLen = Infinity;
+
+    for (let i = 0; i < n; i++) {
+      const iPrev = (i - 1 + n) % n;
+      const iA = i;
+      const iB = (i + 1) % n;
+      const iNext = (i + 2) % n;
+      const pPrev = pts[iPrev];
+      const pA = pts[iA];
+      const pB = pts[iB];
+      const pNext = pts[iNext];
+
+      const stepLen = Math.hypot(pB[0] - pA[0], pB[1] - pA[1]);
+      if (stepLen >= 0.50 || stepLen >= bestLen) continue;
+
+      const dot =
+        (pA[0] - pPrev[0]) * (pNext[0] - pB[0]) +
+        (pA[1] - pPrev[1]) * (pNext[1] - pB[1]);
+      if (dot < -1e-4) continue;
+
+      const ret = scoreWallSupport(pA, pB);
+      const shouldCollapse = stepLen < 0.35 || ret.voxelCount < 3 || ret.passes < 2;
+      if (!shouldCollapse) continue;
+
+      bestLen = stepLen;
+      bestIdx = i;
+    }
+
+    if (bestIdx < 0) break;
+
+    const iPrev = (bestIdx - 1 + n) % n;
+    const iA = bestIdx;
+    const iB = (bestIdx + 1) % n;
+    const iNext = (bestIdx + 2) % n;
+    const pPrev = pts[iPrev];
+    const pA = pts[iA];
+    const pB = pts[iB];
+    const pNext = pts[iNext];
+
+    const sPrev = scoreWallSupport(pPrev, pA);
+    const sNext = scoreWallSupport(pB, pNext);
+    const lenPrev = Math.hypot(pA[0] - pPrev[0], pA[1] - pPrev[1]);
+    const lenNext = Math.hypot(pNext[0] - pB[0], pNext[1] - pB[1]);
+    const scorePrev = sPrev.passes * 10 + sPrev.weight * 0.25 + lenPrev;
+    const scoreNext = sNext.passes * 10 + sNext.weight * 0.25 + lenNext;
+    const isStepVertical = Math.abs(pB[0] - pA[0]) < Math.abs(pB[1] - pA[1]);
+
+    if (scorePrev >= scoreNext) {
+      if (isStepVertical) {
+        pB[1] = pA[1];
+        pNext[1] = pA[1];
+      } else {
+        pB[0] = pA[0];
+        pNext[0] = pA[0];
+      }
+    } else {
+      if (isStepVertical) {
+        pA[1] = pB[1];
+        pPrev[1] = pB[1];
+      } else {
+        pA[0] = pB[0];
+        pPrev[0] = pB[0];
+      }
+    }
+    pts = cleanOrthogonalPolygon(pts);
+  }
+
+  return cleanOrthogonalPolygon(pts);
 }
 
 function computeTopologySignature(pts: [number, number][]): string {
@@ -381,10 +532,7 @@ export class ShellEstimator {
 
     // Ensure CCW winding in (u, v) so inward normal is (-dv, du)
     let orderedUV = signedArea2D(cornersUV) < 0 ? cornersUV.slice().reverse() : cornersUV.slice();
-    orderedUV = orderedUV.filter((pt, idx) => {
-      const next = orderedUV[(idx + 1) % orderedUV.length];
-      return Math.hypot(next[0] - pt[0], next[1] - pt[1]) >= 0.05;
-    });
+    orderedUV = suppressArtificialSteps(cleanOrthogonalPolygon(orderedUV), uvVoxels);
 
     if (orderedUV.length < 3) {
       return {
@@ -442,6 +590,8 @@ export class ShellEstimator {
       this.pendingTopologySig = null;
       this.pendingTopologyCount = 0;
     }
+
+    orderedUV = cleanOrthogonalPolygon(orderedUV);
 
     const cornersXZ: [number, number][] = orderedUV.map(([u, v]) => [
       round3(u * ux + v * vx),
@@ -952,7 +1102,7 @@ export class ShellEstimator {
     candidates.sort((a, b) => b.score - a.score);
     const chosenBins: number[] = [];
     for (const cand of candidates) {
-      if (chosenBins.every((cb) => Math.abs(cb - cand.bin) >= 14)) {
+      if (chosenBins.every((cb) => Math.abs(cb - cand.bin) >= 18)) {
         chosenBins.push(cand.bin);
       }
     }
@@ -1491,17 +1641,43 @@ export class ShellEstimator {
       });
     }
 
-    const coalesceLines = (lines: AxisLine[]): AxisLine[] => {
+    const hasPerpBridge = (coordA: number, coordB: number, perpLines: AxisLine[]): boolean => {
+      const lo = Math.min(coordA, coordB);
+      const hi = Math.max(coordA, coordB);
+      for (const p of perpLines) {
+        if (!p.fromPeak || p.inlierPasses < 2) continue;
+        const overlap = Math.min(p.perpMax, hi) - Math.max(p.perpMin, lo);
+        if (overlap >= 0.10) return true;
+      }
+      return false;
+    };
+
+    const coalesceLines = (lines: AxisLine[], perpLines: AxisLine[]): AxisLine[] => {
       const sorted = lines.slice().sort((a, b) => a.coord - b.coord);
       const merged: AxisLine[] = [];
       for (const ln of sorted) {
-        const last = merged[merged.length - 1];
-        if (last && Math.abs(ln.coord - last.coord) < 0.14) {
-          // Keep stronger peak
+        let mergedIntoIdx = -1;
+        for (let k = merged.length - 1; k >= 0; k--) {
+          const prev = merged[k];
+          const diff = Math.abs(ln.coord - prev.coord);
+          if (diff >= 0.35) break;
+          const isGeneralClose = diff < 0.18;
+          const isSameSideNear =
+            ln.side === prev.side &&
+            ln.side !== 'bound' &&
+            diff < 0.35 &&
+            !hasPerpBridge(prev.coord, ln.coord, perpLines);
+          if (isGeneralClose || isSameSideNear) {
+            mergedIntoIdx = k;
+            break;
+          }
+        }
+        if (mergedIntoIdx >= 0) {
+          const prev = merged[mergedIntoIdx];
           const lnScore = (ln.fromPeak ? 10 : 0) + ln.inlierPasses * 3 + ln.weight;
-          const lastScore = (last.fromPeak ? 10 : 0) + last.inlierPasses * 3 + last.weight;
-          if (lnScore > lastScore) {
-            merged[merged.length - 1] = ln;
+          const prevScore = (prev.fromPeak ? 10 : 0) + prev.inlierPasses * 3 + prev.weight;
+          if (lnScore > prevScore) {
+            merged[mergedIntoIdx] = ln;
           }
         } else {
           merged.push(ln);
@@ -1519,8 +1695,8 @@ export class ShellEstimator {
       return merged;
     };
 
-    const uLines = coalesceLines(rawULines);
-    const vLines = coalesceLines(rawVLines);
+    const uLines = coalesceLines(rawULines, rawVLines);
+    const vLines = coalesceLines(rawVLines, rawULines);
     const K = uLines.length - 1;
     const M = vLines.length - 1;
     if (K < 1 || M < 1) return [];

@@ -160,10 +160,24 @@ export class UIManager {
         this.roomManager.beginFineTuneGesture();
       },
       onCornerDrag: (index, wx, wz, finalize) => {
+        const beforeCount = this.roomManager.getFloorPoints().length;
         this.roomManager.updateFloorPoint(index, wx, wz, Boolean(finalize));
+        if (finalize) {
+          const afterCount = this.roomManager.getFloorPoints().length;
+          if (afterCount < beforeCount) {
+            this.showToast(`Merged corners (${afterCount} walls)`);
+          }
+        }
       },
       onWallSlide: (wallIndex, wx, wz, finalize) => {
+        const beforeCount = this.roomManager.getFloorPoints().length;
         this.roomManager.slideWallSegment(wallIndex, wx, wz, Boolean(finalize));
+        if (finalize) {
+          const afterCount = this.roomManager.getFloorPoints().length;
+          if (afterCount < beforeCount) {
+            this.showToast(`Merged corners (${afterCount} walls)`);
+          }
+        }
       },
       onFurnitureDrag: (id, wx, wz) => {
         this.roomManager.updateFurniture(id, { centerXZ: [wx, wz], source: 'manual' });
